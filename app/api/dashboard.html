@@ -1,0 +1,886 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<meta name="color-scheme" content="dark"/>
+<title>BarelySwingTrade — Console</title>
+<style>
+  @import url("https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Inter:wght@300;400;500&display=swap");
+  :root{
+    --bg:#000000; --bloom:radial-gradient(ellipse at 50% 35%, #0a1929 0%, #000 70%); --panel:rgba(0,0,0,.30); --panel2:rgba(6,182,212,.06); --line:rgba(6,182,212,.20);
+    --ink:#e0f2fe; --dim:#67e8f9; --faint:#0e7490;
+    --pos:#34d399; --neg:#fb7185; --warn:#fbbf24; --accent:#22d3ee;
+    --armed:#22d3ee; --disarmed:#fb7185;
+    --glow:0 0 12px rgba(34,211,238,.25);
+    --mono:'JetBrains Mono',ui-monospace,'Cascadia Code',Menlo,Consolas,monospace;
+    --sans:'Inter',system-ui,-apple-system,sans-serif;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{background:var(--bloom);color:var(--ink);font-family:var(--sans);
+    font-size:13px;line-height:1.45;-webkit-font-smoothing:antialiased;padding:18px;max-width:1100px;margin:0 auto}
+  .grid{display:grid;gap:14px}
+  .panel{background:var(--panel);border:1px solid var(--line);border-radius:3px;padding:16px;backdrop-filter:blur(3px);-webkit-backdrop-filter:blur(3px);box-shadow:var(--glow)}
+  .eyebrow{font-size:10px;letter-spacing:.2em;text-transform:uppercase;color:var(--accent);margin-bottom:10px}
+  /* --- equity instrument --- */
+  .equity-wrap{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:12px}
+  .equity-big{font-size:46px;font-weight:500;letter-spacing:-.02em;font-variant-numeric:tabular-nums;font-family:var(--mono);text-shadow:0 0 18px rgba(34,211,238,.3)}
+  .equity-sub{display:flex;gap:22px;flex-wrap:wrap}
+  .stat .k{font-size:10px;letter-spacing:.1em;text-transform:uppercase;color:var(--faint)}
+  .stat .v{font-size:16px;font-variant-numeric:tabular-nums;font-family:var(--mono)}
+  .pos{color:var(--pos)} .neg{color:var(--neg)} .dim{color:var(--dim)}
+  /* --- arm switch (the signature element) --- */
+  .arm{display:flex;align-items:center;gap:14px}
+  .arm-state{font-size:11px;letter-spacing:.16em;text-transform:uppercase}
+  .switch{position:relative;width:120px;height:38px;border-radius:6px;border:1px solid var(--line);
+    background:var(--panel2);cursor:pointer;overflow:hidden;flex:none;transition:border-color .2s;user-select:none}
+  .switch:hover{border-color:var(--faint)}
+  .switch .track{position:absolute;inset:0;display:flex;align-items:center;justify-content:space-between;
+    padding:0 12px;font-size:10px;letter-spacing:.14em;text-transform:uppercase;color:var(--faint)}
+  .switch .knob{position:absolute;top:3px;bottom:3px;width:54px;border-radius:4px;
+    transition:left .22s cubic-bezier(.4,1.3,.5,1),background .22s;display:flex;align-items:center;justify-content:center;
+    font-size:10px;letter-spacing:.1em;font-weight:600;color:#0a0e14}
+  .switch.armed .knob{left:63px;background:var(--armed);box-shadow:0 0 10px rgba(34,211,238,.6)}
+  .switch.armed .knob::after{content:'ARMED'}
+  .switch.disarmed .knob{left:3px;background:var(--disarmed)}
+  .switch.disarmed .knob::after{content:'OFF'}
+  .switch.pending{opacity:.5;pointer-events:none}
+  .arm-meta{font-size:10px;color:var(--faint)}
+  /* --- regime pill --- */
+  .pill{display:inline-flex;align-items:center;gap:7px;font-size:11px;letter-spacing:.06em;
+    padding:3px 10px;border-radius:999px;border:1px solid var(--line)}
+  .dot{width:7px;height:7px;border-radius:50%;box-shadow:0 0 6px currentColor}
+  .pill.go .dot{background:var(--pos)} .pill.go{color:var(--pos)}
+  .pill.no .dot{background:var(--neg)} .pill.no{color:var(--neg)}
+  .regime-row{display:flex;gap:18px;align-items:center;flex-wrap:wrap;font-size:12px}
+  .regime-row .m{color:var(--dim)} .regime-row .m b{color:var(--ink);font-weight:500}
+  /* --- tables --- */
+  table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;font-family:var(--mono)}
+  th{text-align:right;font-size:10px;letter-spacing:.08em;text-transform:uppercase;color:var(--faint);
+    font-weight:400;padding:6px 10px;border-bottom:1px solid var(--line)}
+  th:first-child,td:first-child{text-align:left}
+  td{padding:7px 10px;border-bottom:1px solid var(--panel2);font-size:12.5px;text-align:right}
+  tr:last-child td{border-bottom:none}
+  .sym{font-weight:600;letter-spacing:.02em}
+  .tag{font-size:9px;letter-spacing:.1em;text-transform:uppercase;padding:1px 6px;border-radius:3px;
+    border:1px solid var(--line);color:var(--dim)}
+  .bar{height:3px;background:var(--panel2);border-radius:2px;overflow:hidden;width:46px;display:inline-block;vertical-align:middle;margin-right:6px}
+  .bar > i{display:block;height:100%;background:var(--accent)}
+  .empty{color:var(--faint);font-size:12px;padding:10px 0}
+  .head{display:flex;justify-content:space-between;align-items:center;margin-bottom:14px}
+  .head h1{font-size:13px;font-weight:600;letter-spacing:.12em;color:var(--accent);font-family:var(--mono)}
+  .head .ts{font-size:10px;color:var(--faint)}
+  .two{grid-template-columns:1fr 1fr}
+  @media(max-width:720px){.two{grid-template-columns:1fr}.equity-big{font-size:36px}}
+  .flash{animation:fl .6s ease}
+  @keyframes fl{0%{background:rgba(88,166,255,.08)}100%{background:transparent}}
+  a.src{color:var(--faint);text-decoration:none;font-size:10px}
+  .tune-body{display:flex;flex-direction:column;gap:18px}
+  .tune-row{display:grid;grid-template-columns:1fr;gap:6px}
+  .tune-head{display:flex;justify-content:space-between;align-items:baseline}
+  .tune-label{font-size:12.5px;color:var(--ink)}
+  .tune-val{font-variant-numeric:tabular-nums;font-size:14px;font-weight:600;color:var(--accent)}
+  .tune-val.modified{color:var(--warn)}
+  input[type=range]{-webkit-appearance:none;appearance:none;width:100%;height:4px;border-radius:2px;
+    background:var(--panel2);outline:none;cursor:pointer}
+  input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:16px;height:16px;border-radius:50%;
+    background:var(--accent);cursor:pointer;border:2px solid var(--bg);box-shadow:0 0 6px rgba(34,211,238,.5)}
+  input[type=range]::-moz-range-thumb{width:16px;height:16px;border-radius:50%;background:var(--accent);
+    cursor:pointer;border:2px solid var(--bg)}
+  .tune-hint{display:flex;justify-content:space-between;font-size:10px;color:var(--faint);letter-spacing:.04em}
+  .tune-note{font-size:10px;color:var(--faint);font-style:italic}
+  .tune-default{font-size:10px;color:var(--faint)}
+  .tune-foot{display:flex;align-items:center;gap:14px;margin-top:16px;padding-top:14px;border-top:1px solid var(--line)}
+  .btn-reset{background:var(--panel2);border:1px solid var(--line);color:var(--dim);font-family:var(--mono);
+    font-size:11px;padding:6px 12px;border-radius:5px;cursor:pointer;letter-spacing:.04em}
+  .btn-reset:hover{border-color:var(--faint);color:var(--ink)}
+  .tune-status{font-size:11px;color:var(--faint)}
+  .tune-status.saved{color:var(--pos)}
+
+  @keyframes flicker{0%,100%{opacity:1}92%{opacity:.96}93%{opacity:1}}
+  .head h1{animation:flicker 8s infinite}
+  .live-dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--accent);box-shadow:0 0 6px var(--accent);margin-right:7px;vertical-align:middle;animation:pulse 2s infinite}
+  @keyframes pulse{0%,100%{opacity:1}50%{opacity:.4}}
+  #ambient{position:fixed;inset:0;width:100%;height:100%;pointer-events:none;z-index:0}
+  body>*:not(#ambient){position:relative;z-index:1}
+  /* richer glass: stronger glow, brighter hairline */
+  .panel{border-color:rgba(34,211,238,.28);box-shadow:0 0 18px rgba(34,211,238,.10),inset 0 0 30px rgba(34,211,238,.03)}
+  /* corner brackets on panels (HUD framing) */
+  .panel{position:relative}
+  .panel::before,.panel::after{content:'';position:absolute;width:12px;height:12px;border:1px solid var(--accent);opacity:.5}
+  .panel::before{top:-1px;left:-1px;border-right:none;border-bottom:none}
+  .panel::after{bottom:-1px;right:-1px;border-left:none;border-top:none}
+  .equity-big{text-shadow:0 0 24px rgba(34,211,238,.45),0 0 4px rgba(34,211,238,.3)}
+  body::before{content:'';position:fixed;inset:0;z-index:0;pointer-events:none;background-image:linear-gradient(rgba(34,211,238,.035) 1px,transparent 1px),linear-gradient(90deg,rgba(34,211,238,.035) 1px,transparent 1px);background-size:44px 44px;mask-image:radial-gradient(ellipse at 50% 35%,#000 30%,transparent 75%);-webkit-mask-image:radial-gradient(ellipse at 50% 35%,#000 30%,transparent 75%)}
+  /* gentle breathing on panel corner brackets */
+  .panel::before,.panel::after{animation:bracket 4s ease-in-out infinite}
+  @keyframes bracket{0%,100%{opacity:.5}50%{opacity:.85}}
+</style>
+</head>
+<body>
+<canvas id="ambient"></canvas>
+  <div class="head">
+    <h1>BARELYSWINGTRADE · CONSOLE</h1>
+    <div class="ts" id="ts"><span class="live-dot"></span>connecting…</div>
+  </div>
+
+  <div class="grid">
+    <!-- EQUITY + ARM -->
+    <div class="panel">
+      <div class="equity-wrap">
+        <div>
+          <div class="eyebrow">Live Equity</div>
+          <div class="equity-big" id="equity">—</div>
+          <div class="equity-sub" style="margin-top:10px">
+            <div class="stat"><div class="k">Start</div><div class="v dim" id="start">—</div></div>
+            <div class="stat"><div class="k">Realized</div><div class="v" id="realized">—</div></div>
+            <div class="stat"><div class="k">Unrealized</div><div class="v" id="unrealized">—</div></div>
+          </div>
+        </div>
+        <div class="arm">
+          <div>
+            <div class="eyebrow" style="margin-bottom:6px">Auto-confirm</div>
+            <div class="switch" id="switch" title="Toggle the autonomous fill engine">
+              <div class="track"><span>off</span><span>armed</span></div>
+              <div class="knob"></div>
+            </div>
+            <div class="arm-meta" id="armMeta">—</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- REGIME -->
+    <div class="panel">
+      <div class="eyebrow">Market Regime</div>
+      <div class="regime-row">
+        <span class="pill" id="regimePill"><span class="dot"></span><span id="regimeText">—</span></span>
+        <span class="m">SPY ADX <b id="adx">—</b></span>
+        <span class="m">200 EMA <b id="ema">—</b></span>
+        <span class="m">VIXY <b id="vix">—</b></span>
+        <span class="m">as of <b id="asof">—</b></span>
+      </div>
+    </div>
+
+    <!-- POSITIONS -->
+    <div class="panel">
+      <div class="eyebrow">Open Positions</div>
+      <table id="posTable">
+        <thead><tr><th>Symbol</th><th>Entry</th><th>Last</th><th>Stop</th><th>Target</th><th>Shares</th><th>Unreal.</th><th>Hold</th></tr></thead>
+        <tbody id="posBody"><tr><td colspan="8" class="empty">loading…</td></tr></tbody>
+      </table>
+    </div>
+
+    <div class="grid two">
+      <!-- PENDINGS -->
+      <div class="panel">
+        <div class="eyebrow">Pending</div>
+        <table>
+          <thead><tr><th>Symbol</th><th>Zone</th><th>Stop</th><th>Target</th><th>Sh</th></tr></thead>
+          <tbody id="pendBody"><tr><td colspan="5" class="empty">—</td></tr></tbody>
+        </table>
+      </div>
+      <!-- TRADES -->
+      <div class="panel">
+        <div class="eyebrow">Recent Trades · <span id="realizedSum" class="dim"></span></div>
+        <table>
+          <thead><tr><th>Symbol</th><th>Exit</th><th>P&amp;L</th><th>R</th></tr></thead>
+          <tbody id="tradeBody"><tr><td colspan="4" class="empty">—</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+    <!-- UNIVERSE -->
+    <div class="panel">
+      <details id="uniDetails">
+        <summary class="eyebrow" style="cursor:pointer;list-style:none;display:flex;justify-content:space-between;margin-bottom:0">
+          <span>Universe &middot; <span id="uniCount">&mdash;</span></span><span id="uniChev">&#9656;</span>
+        </summary>
+        <div id="uniBody" class="empty" style="margin-top:12px">loading&hellip;</div>
+      </details>
+    </div>
+
+    <!-- ENGINE TUNING -->
+    <div class="panel">
+      <div class="eyebrow">Engine Tuning</div>
+      <div id="tuneBody" class="tune-body">
+        <div class="empty">loading settings…</div>
+      </div>
+      <div class="tune-foot">
+        <button id="tuneReset" class="btn-reset">Reset to defaults</button>
+        <span id="tuneStatus" class="tune-status"></span>
+      </div>
+    </div>
+
+  </div>
+
+<script>
+// ─── ambient layer (ported from JARVIS HUD) ───
+(function(){
+  const canvas=document.getElementById('ambient'); if(!canvas) return;
+  const ctx=canvas.getContext('2d');
+  function resize(){ canvas.width=window.innerWidth; canvas.height=window.innerHeight; }
+  resize(); window.addEventListener('resize',resize);
+  let particles=Array.from({length:80},()=>({
+    x:Math.random()*canvas.width, y:Math.random()*canvas.height,
+    vx:(Math.random()-0.5)*0.3, vy:(Math.random()-0.5)*0.3, r:Math.random()*1.5+0.3}));
+  let scanY=0, animId;
+  function tick(){
+    ctx.fillStyle='rgba(0,0,0,0.05)'; ctx.fillRect(0,0,canvas.width,canvas.height);
+    particles.forEach(p=>{
+      p.x+=p.vx; p.y+=p.vy;
+      if(p.x<0||p.x>canvas.width)p.vx*=-1;
+      if(p.y<0||p.y>canvas.height)p.vy*=-1;
+      ctx.beginPath(); ctx.arc(p.x,p.y,p.r,0,Math.PI*2);
+      ctx.fillStyle='rgba(34,211,238,'+(p.r*0.3)+')'; ctx.fill();
+    });
+    for(let i=0;i<particles.length;i++)for(let j=i+1;j<particles.length;j++){
+      const dx=particles[i].x-particles[j].x, dy=particles[i].y-particles[j].y;
+      const dist=Math.sqrt(dx*dx+dy*dy);
+      if(dist<120){ ctx.beginPath(); ctx.moveTo(particles[i].x,particles[i].y);
+        ctx.lineTo(particles[j].x,particles[j].y);
+        ctx.strokeStyle='rgba(34,211,238,'+((1-dist/120)*0.14)+')'; ctx.stroke(); }
+    }
+    scanY=(scanY+1)%canvas.height;
+    const g=ctx.createLinearGradient(0,scanY-30,0,scanY+30);
+    g.addColorStop(0,'rgba(34,211,238,0)'); g.addColorStop(0.5,'rgba(34,211,238,0.07)'); g.addColorStop(1,'rgba(34,211,238,0)');
+    ctx.fillStyle=g; ctx.fillRect(0,scanY-30,canvas.width,60);
+    animId=requestAnimationFrame(tick);
+  }
+  function start(){ if(!animId) animId=requestAnimationFrame(tick); }
+  function stop(){ if(animId){ cancelAnimationFrame(animId); animId=null; } }
+  document.addEventListener('visibilitychange',()=>{ document.hidden?stop():start(); });
+  tick();
+})();
+
+const $ = id => document.getElementById(id);
+const money = n => (n==null?'—':(n<0?'-':'')+'$'+Math.abs(n).toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2}));
+const signed = n => (n==null?'—':(n>=0?'+':'')+money(n).replace('$',(n<0?'-$':'$')).replace('--','-'));
+const cls = n => n==null?'dim':(n>=0?'pos':'neg');
+
+
+// small SVG ring gauge — ported from JARVIS CPURamRings
+function holdRing(held, max){
+  const r=11, C=2*Math.PI*r, pct=Math.min(1, held/max), dash=pct*C;
+  const col = pct>=0.85 ? 'var(--warn)' : 'var(--accent)';
+  return `<span style="display:inline-flex;align-items:center;gap:7px;justify-content:flex-end">
+    <svg width="28" height="28" viewBox="-14 -14 28 28" style="flex:none">
+      <circle r="${r}" fill="none" stroke="rgba(6,182,212,.18)" stroke-width="2.4"/>
+      <circle r="${r}" fill="none" stroke="${col}" stroke-width="2.4" stroke-linecap="round"
+        stroke-dasharray="${dash} ${C}" transform="rotate(-90)"
+        style="filter:drop-shadow(0 0 2px ${col})"/>
+    </svg>
+    <span class="dim" style="font-size:11px">${held}/${max}</span></span>`;
+}
+
+async function getJSON(p){ const r=await fetch(p,{cache:'no-store'}); if(!r.ok) throw new Error(p+' '+r.status); return r.json(); }
+
+function renderAccount(a){
+  $('equity').textContent = money(a.equity);
+  $('start').textContent = money(a.starting_capital);
+  const rz=$('realized'); rz.textContent=signed(a.realized_pnl); rz.className='v '+cls(a.realized_pnl);
+  const uz=$('unrealized'); uz.textContent=signed(a.unrealized_pnl); uz.className='v '+cls(a.unrealized_pnl);
+  // map symbol -> latest_close + unrealized for the positions table
+  const m={}; (a.open_marks||[]).forEach(o=>m[o.symbol]=o); return m;
+}
+function renderPositions(rows, marks){
+  const b=$('posBody');
+  if(!rows.length){ b.innerHTML='<tr><td colspan="8" class="empty">No open positions</td></tr>'; return; }
+  b.innerHTML = rows.map(p=>{
+    const mk=marks[p.symbol]||{}; const last=mk.latest_close, ur=mk.unrealized;
+    const pct = Math.min(100, Math.round((p.bars_held/p.max_hold_bars)*100));
+    const q = p.quality?`<span class="tag">${p.quality}</span>`:'';
+    return `<tr>
+      <td><span class="sym">${p.symbol}</span> ${q}</td>
+      <td>${money(p.entry_price)}</td>
+      <td>${last==null?'—':money(last)}</td>
+      <td>${money(p.current_stop)}</td>
+      <td>${money(p.target_1)}</td>
+      <td>${p.shares_remaining}</td>
+      <td class="${cls(ur)}">${ur==null?'—':signed(ur)}</td>
+      <td>${holdRing(p.bars_held, p.max_hold_bars)}</td>
+    </tr>`;
+  }).join('');
+}
+function renderPendings(d){
+  const b=$('pendBody'); const rows=d.pendings||[];
+  if(!rows.length){ b.innerHTML='<tr><td colspan="5" class="empty">Nothing queued</td></tr>'; return; }
+  b.innerHTML = rows.map(p=>`<tr>
+    <td><span class="sym">${p.symbol}</span></td>
+    <td class="dim">${p.zone_low>0?money(p.zone_low)+'–':''}${money(p.zone_high)}</td>
+    <td>${money(p.stop_loss)}</td><td>${money(p.target_1)}</td><td>${p.shares}</td></tr>`).join('');
+}
+function renderTrades(d){
+  const b=$('tradeBody'); const rows=(d.trades||[]).slice(0,6);
+  $('realizedSum').textContent = 'realized '+signed(d.realized_pnl);
+  $('realizedSum').className = cls(d.realized_pnl);
+  if(!rows.length){ b.innerHTML='<tr><td colspan="4" class="empty">No closed trades</td></tr>'; return; }
+  b.innerHTML = rows.map(t=>`<tr>
+    <td><span class="sym">${t.symbol}</span></td>
+    <td class="dim">${t.closed_at_bar}</td>
+    <td class="${cls(t.pnl_dollars)}">${signed(t.pnl_dollars)}</td>
+    <td class="${cls(t.pnl_r)}">${t.pnl_r>=0?'+':''}${t.pnl_r.toFixed(2)}R</td></tr>`).join('');
+}
+function renderRegime(r){
+  const pill=$('regimePill'), txt=$('regimeText');
+  if(r.is_tradeable){ pill.className='pill go'; txt.textContent='Tradeable'; }
+  else { pill.className='pill no'; txt.textContent='Suppressed'; }
+  $('adx').textContent=r.spy_adx; $('ema').textContent=r.spy_above_200ema?'above':'below';
+  $('vix').textContent=r.vix==null?'n/a':('$'+r.vix); $('asof').textContent=r.as_of;
+}
+function renderArm(a){
+  const sw=$('switch');
+  sw.classList.remove('pending');
+  sw.classList.toggle('armed', a.enabled);
+  sw.classList.toggle('disarmed', !a.enabled);
+  $('armMeta').textContent = a.enabled
+    ? 'Engine fills pendings automatically'
+    : 'Paused — no automatic fills';
+}
+
+let busy=false;
+$('switch').addEventListener('click', async ()=>{
+  if(busy) return;
+  const armed = $('switch').classList.contains('armed');
+  const next = !armed;
+  const verb = next ? 'ARM' : 'DISARM';
+  if(!confirm(`${verb} the auto-confirm engine?\n\n`+(next
+      ? 'It will automatically fill pending entries on each scan.'
+      : 'Pending entries will NOT be auto-filled until you arm it again.'))) return;
+  busy=true; $('switch').classList.add('pending');
+  try{
+    const r = await fetch('/autoconfirm',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled:next})});
+    if(!r.ok) throw new Error('toggle '+r.status);
+    renderArm(await r.json());
+  }catch(e){ alert('Could not change the engine state: '+e.message); }
+  finally{ busy=false; $('switch').classList.remove('pending'); }
+});
+
+async function refresh(){
+  try{
+    const [acc,pos,pend,tr,reg,arm] = await Promise.all([
+      getJSON('/account'),getJSON('/positions'),getJSON('/pendings'),
+      getJSON('/trades?limit=6'),getJSON('/regime').catch(()=>null),getJSON('/autoconfirm')
+    ]);
+    const marks = renderAccount(acc);
+    renderPositions(pos.positions, marks);
+    renderPendings(pend);
+    renderTrades(tr);
+    if(reg) renderRegime(reg);
+    if(!busy) renderArm(arm);
+    const d=new Date();
+    loadTuning();
+    $('ts').textContent = 'updated '+d.toLocaleTimeString();
+  }catch(e){
+    $('ts').textContent = 'connection error — retrying';
+  }
+}
+// ─── engine tuning (v2: render-once, drag-safe) ───
+let tuneSpec=null, tuneVals=null, tuneBuilt=false, tuneDragging=false;
+const TUNE_HINTS={min_rr:['lenient','strict'],max_hold_bars:['shorter swing','longer hold'],max_open_positions:['conservative','more exposure']};
+
+async function loadTuning(){
+  try{
+    const d=await getJSON('/settings');
+    tuneSpec=d.spec; tuneVals=d.values;
+    if(!tuneBuilt) buildTuning(); else syncTuning();
+  }catch(e){ if(!tuneBuilt) $('tuneBody').innerHTML='<div class="empty">settings unavailable</div>'; }
+}
+
+// Build the DOM ONCE. Never rebuilt afterwards — so the slider you're
+// dragging is never destroyed under your cursor.
+function buildTuning(){
+  $('tuneBody').innerHTML = Object.keys(tuneSpec).map(key=>{
+    const s=tuneSpec[key], h=TUNE_HINTS[key]||['',''];
+    return `<div class="tune-row">
+      <div class="tune-head">
+        <span class="tune-label">${s.label}</span>
+        <span class="tune-val" id="tv_${key}"></span>
+      </div>
+      <input type="range" id="tr_${key}" min="${s.lo}" max="${s.hi}" step="${s.step}"/>
+      <div class="tune-hint"><span>← ${h[0]}</span><span>${h[1]} →</span></div>
+      <div class="tune-default" id="td_${key}"></div>
+    </div>`;
+  }).join('');
+  Object.keys(tuneSpec).forEach(key=>{
+    const sl=$('tr_'+key);
+    sl.addEventListener('input', ()=>{ tuneDragging=true; paintRow(key, parseFloat(sl.value)); });
+    sl.addEventListener('change', ()=>{ tuneDragging=false;
+      const v=parseFloat(sl.value);
+      if(key==='max_open_positions' && v>3 && v>parseFloat(tuneVals[key])){
+        if(!confirm(`Raise max open positions to ${v}?\n\nPre-committed cap is 3. Raising it increases concurrent exposure.\nAdmission-only: open positions are unaffected.`)){
+          sl.value=tuneVals[key]; paintRow(key, parseFloat(tuneVals[key])); return;
+        }
+      }
+      saveTuning(key, v);
+    });
+  });
+  tuneBuilt=true;
+  syncTuning();
+}
+
+// Update the displayed value/label for one row (no DOM rebuild).
+function paintRow(key, value){
+  const s=tuneSpec[key];
+  const modified = value!==s.default;
+  const tv=$('tv_'+key), td=$('td_'+key);
+  if(tv){ tv.textContent = (s.step<1 ? value.toFixed(1) : value);
+          tv.classList.toggle('modified', modified); }
+  if(td){ td.textContent = `default ${s.default}${modified?' · modified':''}${s.note?` · ${s.note}`:''}`; }
+}
+
+// Push current tuneVals into the existing controls (used on load + after save),
+// but NEVER while the user is mid-drag.
+function syncTuning(){
+  if(tuneDragging) return;
+  Object.keys(tuneSpec).forEach(key=>{
+    const sl=$('tr_'+key); if(!sl) return;
+    sl.value=tuneVals[key];
+    paintRow(key, parseFloat(tuneVals[key]));
+  });
+}
+
+async function saveTuning(key,value){
+  const st=$('tuneStatus'); st.textContent='saving…'; st.className='tune-status';
+  try{
+    const r=await fetch('/settings',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({key,value})});
+    if(!r.ok) throw new Error('save '+r.status);
+    const d=await r.json(); tuneVals=d.all.values; tuneSpec=d.all.spec;
+    paintRow(key, parseFloat(tuneVals[key]));      // reflect clamped value
+    $('tr_'+key).value=tuneVals[key];
+    st.textContent='saved'; st.className='tune-status saved';
+    setTimeout(()=>{ if(st.textContent==='saved') st.textContent=''; },1800);
+  }catch(e){ st.textContent='save failed — not applied'; st.className='tune-status'; }
+}
+
+$('tuneReset').addEventListener('click', async ()=>{
+  if(!confirm('Reset all engine settings to their defaults?')) return;
+  try{
+    const r=await fetch('/settings/reset',{method:'POST'}); const d=await r.json();
+    tuneVals=d.values; tuneSpec=d.spec; tuneDragging=false; syncTuning();
+    const st=$('tuneStatus'); st.textContent='reset to defaults'; st.className='tune-status saved';
+    setTimeout(()=>{ if(st.textContent==='reset to defaults') st.textContent=''; },1800);
+  }catch(e){}
+});
+
+
+// Universe management panel
+let universeState = null;
+let universeSelected = null;
+let universeBusy = false;
+let universeReadiness = {};
+
+function universeElement(tag, text) {
+    const el = document.createElement(tag);
+    if (text !== undefined) el.textContent = text;
+    return el;
+}
+
+function universeButton(label, fn) {
+    const b = universeElement('button', label);
+    b.type = 'button';
+    b.className = 'btn-reset';
+    b.style.margin = '3px';
+    b.addEventListener('click', fn);
+    return b;
+}
+
+function universeSelect(values, current) {
+    const el = document.createElement('select');
+
+    for (const value of values) {
+        const option = universeElement('option', value);
+        option.value = value;
+        el.appendChild(option);
+    }
+
+    el.value = current;
+    return el;
+}
+
+function universeField(parent, label, input) {
+    const row = universeElement('label');
+    row.style.display = 'block';
+    row.style.margin = '8px 0';
+
+    const caption = universeElement('span', label);
+    caption.style.display = 'block';
+    caption.style.marginBottom = '4px';
+
+    row.append(caption, input);
+    parent.appendChild(row);
+}
+
+async function loadUniverse() {
+    try {
+        universeState = await getJSON('/universe/manage');
+
+        try {
+            const readiness = await getJSON('/universe/readiness');
+
+            universeReadiness = Object.fromEntries(
+                readiness.symbols.map(s => [s.ticker, s])
+            );
+        } catch (e) {
+            universeReadiness = {};
+        }
+
+        renderUniverse();
+    } catch (e) {
+        $('uniBody').textContent =
+            'Universe manager unavailable: ' + e.message;
+    }
+}
+
+function renderUniverse() {
+    const d = universeState;
+    const body = $('uniBody');
+
+    body.replaceChildren();
+    body.className = '';
+
+    const rows = d.symbols;
+    const tradeable = rows.filter(s => s.is_tradeable);
+    const enabled = tradeable.filter(s => s.enabled);
+
+    $('uniCount').textContent =
+        enabled.length + ' active / ' +
+        tradeable.length + ' tradeable';
+
+    const summary = universeElement(
+        'div',
+        rows.length + ' registered · ' +
+        enabled.length + ' enabled · ' +
+        (tradeable.length - enabled.length) + ' disabled · ' +
+        'Revision ' + d.revision
+    );
+
+    summary.style.marginBottom = '12px';
+    body.appendChild(summary);
+
+    const toolbar = universeElement('div');
+
+    const search = document.createElement('input');
+    search.placeholder = 'Search ticker or sector';
+    search.style.width = '100%';
+    search.style.marginBottom = '8px';
+
+    toolbar.appendChild(search);
+
+    toolbar.appendChild(
+        universeButton('Add symbol', () => {
+            if (universeBusy) return;
+            universeSelected = null;
+            renderUniverseForm(form, null);
+        })
+    );
+
+    toolbar.appendChild(
+        universeButton('Refresh', async () => {
+            if (!universeBusy) await loadUniverse();
+        })
+    );
+
+    toolbar.appendChild(
+        universeButton('Export JSON', () => {
+            const blob = new Blob(
+                [JSON.stringify(universeState, null, 2)],
+                {type: 'application/json'}
+            );
+
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+
+            a.href = url;
+            a.download = 'universe-registry-r' +
+                universeState.revision + '.json';
+
+            a.click();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+        })
+    );
+
+    body.appendChild(toolbar);
+
+    const filter = universeSelect(
+        ['ALL', 'CORE', 'THEME', 'SPEC',
+         'DISABLED', 'REGIME'],
+        'ALL'
+    );
+
+    universeField(body, 'Filter', filter);
+
+    const list = universeElement('div');
+    list.style.maxHeight = '350px';
+    list.style.overflowY = 'auto';
+    body.appendChild(list);
+
+    const form = universeElement('div');
+    form.id = 'universeEditor';
+    form.style.marginTop = '12px';
+    body.appendChild(form);
+
+    function renderList() {
+        list.replaceChildren();
+
+        const query = search.value.trim().toUpperCase();
+        const mode = filter.value;
+
+        for (const s of rows) {
+            if (
+                query &&
+                !(s.ticker + ' ' + s.sector)
+                    .toUpperCase().includes(query)
+            ) continue;
+
+            if (
+                mode === 'DISABLED' &&
+                (!s.is_tradeable || s.enabled)
+            ) continue;
+
+            if (mode === 'REGIME' && s.is_tradeable)
+                continue;
+
+            if (
+                ['CORE', 'THEME', 'SPEC'].includes(mode) &&
+                (!s.is_tradeable || s.tier !== mode)
+            ) continue;
+
+            const locked = d.protected.includes(s.ticker);
+
+            const line = universeElement('div');
+            line.style.display = 'flex';
+            line.style.alignItems = 'center';
+            line.style.gap = '8px';
+            line.style.padding = '5px 0';
+
+            const name = universeElement('strong', s.ticker);
+            name.style.minWidth = '58px';
+
+            const meta = universeElement(
+                'span',
+                s.tier + ' · ' + s.sector
+            );
+
+            meta.style.flex = '1';
+
+            const status = universeElement(
+                'span',
+                !s.is_tradeable ? 'Regime' :
+                !s.enabled ? 'Disabled' : 'Enabled'
+            );
+
+            const readiness = universeReadiness[s.ticker];
+
+            if (readiness && s.is_tradeable) {
+                status.textContent +=
+                    ' · ' + readiness.bars + '/200 bars';
+
+                if (!readiness.history_ready)
+                    status.textContent += ' · Warming';
+
+                if (readiness.latest_bar)
+                    status.title =
+                        'Latest cached bar: ' +
+                        readiness.latest_bar;
+            } else if (s.pending_history) {
+                status.textContent += ' · History flagged';
+            }
+
+            const edit = universeButton(
+                locked ? 'Locked' : 'Edit',
+                () => {
+                    if (universeBusy) return;
+                    universeSelected = s.ticker;
+                    renderUniverseForm(form, s);
+                }
+            );
+
+            edit.disabled = locked;
+            line.append(name, meta, status, edit);
+            list.appendChild(line);
+        }
+    }
+
+    search.addEventListener('input', renderList);
+    filter.addEventListener('change', renderList);
+
+    renderList();
+
+    const selected = rows.find(
+        s => s.ticker === universeSelected
+    );
+
+    if (selected)
+        renderUniverseForm(form, selected);
+}
+
+function renderUniverseForm(form, symbol) {
+    form.replaceChildren();
+
+    const heading = universeElement(
+        'strong',
+        symbol ? 'Edit ' + symbol.ticker : 'Add symbol'
+    );
+
+    form.appendChild(heading);
+
+    const ticker = document.createElement('input');
+
+    ticker.value = symbol ? symbol.ticker : '';
+    ticker.placeholder = 'Ticker';
+    ticker.maxLength = 14;
+    ticker.disabled = !!symbol;
+
+    universeField(form, 'Ticker', ticker);
+
+    const tier = universeSelect(
+        universeState.tiers,
+        symbol ? symbol.tier : 'SPEC'
+    );
+
+    universeField(form, 'Tier', tier);
+
+    const sector = universeSelect(
+        universeState.sectors,
+        symbol ? symbol.sector : 'unclassified'
+    );
+
+    universeField(form, 'Sector', sector);
+
+    const etf = document.createElement('input');
+    etf.type = 'checkbox';
+    etf.checked = symbol ? symbol.is_etf : false;
+
+    universeField(form, 'ETF', etf);
+
+    const enabled = document.createElement('input');
+    enabled.type = 'checkbox';
+    enabled.checked = symbol ? symbol.enabled : false;
+
+    // New registrations must be disabled.
+    // Re-enabling is deferred until provider validation
+    // is installed in the backend.
+    enabled.disabled = !symbol;
+
+    universeField(form, 'Enabled for new entries', enabled);
+
+    const notes = document.createElement('textarea');
+    notes.value = symbol ? symbol.notes : '';
+    notes.maxLength = 500;
+    notes.rows = 3;
+    notes.style.width = '100%';
+
+    universeField(form, 'Notes', notes);
+
+    const status = universeElement('div');
+    status.style.marginTop = '8px';
+
+    if (!symbol || !symbol.enabled) {
+        status.textContent =
+            'Save new symbols first. Enabling an existing symbol requires automatic provider validation.';
+    }
+
+    const revision = universeState.revision;
+
+    const save = universeButton('Save changes', async () => {
+        if (universeBusy) return;
+
+        const name = ticker.value.trim().toUpperCase();
+
+        if (!/^[A-Z]{1,10}(\.[A-Z]{1,3})?$/.test(name)) {
+            status.textContent = 'Invalid ticker format';
+            return;
+        }
+
+        if (
+            !symbol &&
+            universeState.symbols.some(s => s.ticker === name)
+        ) {
+            status.textContent =
+                'Symbol already exists. Use Edit instead.';
+            return;
+        }
+
+        if (
+            symbol &&
+            symbol.enabled &&
+            !enabled.checked &&
+            !confirm('Disable new entries for ' + name + '?')
+        ) return;
+
+        const payload = {
+            revision,
+            tier: tier.value,
+            sector: sector.value,
+            is_etf: etf.checked,
+            enabled: enabled.checked,
+            notes: notes.value
+        };
+
+        universeBusy = true;
+        save.disabled = true;
+        status.textContent = 'Saving...';
+
+        try {
+            const response = await fetch(
+                '/universe/manage/' + encodeURIComponent(name),
+                {
+                    method: 'PUT',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'X-Universe-Edit': '1'
+                    },
+                    body: JSON.stringify(payload)
+                }
+            );
+
+            const result = await response.json();
+
+            if (response.status === 409) {
+                throw new Error(
+                    'Registry changed. Refresh before saving again.'
+                );
+            }
+
+            if (!response.ok) {
+                throw new Error(
+                    typeof result.detail === 'string' ?
+                    result.detail : JSON.stringify(result.detail)
+                );
+            }
+
+            universeSelected = name;
+            await loadUniverse();
+
+        } catch (e) {
+            status.textContent = e.message;
+        } finally {
+            universeBusy = false;
+            save.disabled = false;
+        }
+    });
+
+    form.appendChild(save);
+
+    form.appendChild(
+        universeButton('Cancel', () => {
+            if (universeBusy) return;
+            universeSelected = null;
+            form.replaceChildren();
+        })
+    );
+
+    form.appendChild(status);
+}
+
+$('uniDetails').addEventListener('toggle', ()=>{ $('uniChev').innerHTML = $('uniDetails').open ? '&#9662;' : '&#9656;'; });
+loadUniverse();
+
+loadTuning();
+
+refresh();
+setInterval(refresh, 30000);
+</script>
+</body>
+</html>
