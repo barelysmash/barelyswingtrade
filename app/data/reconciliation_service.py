@@ -127,6 +127,7 @@ def reconcile_incremental(
     incoming: pd.DataFrame,
     *,
     transaction_guard=None,
+    transaction_complete=None,
 ) -> ReconcileResult:
 
     symbol = snapshot.symbol
@@ -207,6 +208,9 @@ def reconcile_incremental(
             state = "verified"
         else:
             state = "unknown"
+
+        if transaction_complete is not None:
+            transaction_complete(conn)
 
         return ReconcileResult(
             symbol,

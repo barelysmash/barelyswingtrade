@@ -57,6 +57,7 @@ def fetch_and_reconcile(
     end: date,
     *,
     transaction_guard=None,
+    transaction_complete=None,
 ) -> RefreshOutcome:
 
     snapshot = read_snapshot(db_path, symbol)
@@ -90,6 +91,7 @@ def fetch_and_reconcile(
     result = reconcile_incremental(
         db_path, snapshot, incoming,
         transaction_guard=transaction_guard,
+        transaction_complete=transaction_complete,
     )
 
     if not result.requires_full_refresh:

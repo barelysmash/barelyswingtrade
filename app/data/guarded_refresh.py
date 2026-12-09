@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 
 from app.data.reconciliation import validate_history
+from app.data.history_binding import complete_validated_refresh
 from app.data.reconciliation_provider import (
     fetch_and_reconcile,
 )
@@ -84,6 +85,11 @@ def guarded_refresh(
                 conn, symbol, required, attempt
             )
 
+        def transaction_complete(conn):
+            complete_validated_refresh(
+                conn, symbol, required, attempt
+            )
+
         outcome = fetch_and_reconcile(
             db_path,
             checked_client,
@@ -91,6 +97,7 @@ def guarded_refresh(
             default_start,
             required,
             transaction_guard=transaction_guard,
+            transaction_complete=transaction_complete,
         )
 
         # Quarantined histories remain unavailable.
@@ -115,15 +122,8 @@ def guarded_refresh(
             )
             return outcome
 
-        finish_refresh(
-            db_path,
-            symbol,
-            required,
-            attempt,
-            success=True,
-            reason="completed_session_validated",
-        )
-
+        # The successful refresh and its digest receipt
+        # were committed atomically with reconciliation.
         return outcome
 
     except Exception as exc:

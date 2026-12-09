@@ -1,0 +1,161 @@
+"""Bind successful refreshes to the exact committed history."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date, datetime, timezone
+
+from app.data.reconciliation import (
+    history_digest,
+    quality_state,
+)
+
+from app.data.replacement_evidence import (
+    quarantine_revision,
+)
+
+from app.data.refresh_quality import (
+    record_event,
+    require_refresh_owner,
+)
+
+
+@dataclass(frozen=True)
+class HistoryBinding:
+    symbol: str
+    required_session: str
+    attempt_id: int
+    history_digest: str
+    reconciliation_revision: int
+    validated_at: str
+
+
+def ensure_binding_schema(conn):
+    if not conn.in_transaction:
+        raise RuntimeError("transaction_required")
+
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS history_bindings (
+            symbol TEXT PRIMARY KEY,
+            required_session TEXT NOT NULL,
+            attempt_id INTEGER NOT NULL,
+            history_digest TEXT NOT NULL,
+            reconciliation_revision INTEGER NOT NULL,
+            validated_at TEXT NOT NULL
+        )
+    """)
+
+
+def read_history_binding(conn, symbol):
+    exists = conn.execute("""
+        SELECT 1
+        FROM sqlite_master
+        WHERE type='table'
+          AND name='history_bindings'
+    """).fetchone()
+
+    if not exists:
+        return None
+
+    row = conn.execute("""
+        SELECT symbol,
+               required_session,
+               attempt_id,
+               history_digest,
+               reconciliation_revision,
+               validated_at
+        FROM history_bindings
+        WHERE symbol=?
+    """, (symbol,)).fetchone()
+
+    return HistoryBinding(*row) if row else None
+
+
+def complete_validated_refresh(
+    conn,
+    symbol: str,
+    required_session: date,
+    attempt_id: int,
+):
+    """Complete an accepted refresh within its write transaction."""
+
+    if not conn.in_transaction:
+        raise RuntimeError("transaction_required")
+
+    require_refresh_owner(
+        conn,
+        symbol,
+        required_session,
+        attempt_id,
+    )
+
+    if quality_state(conn, symbol) == "quarantined":
+        raise ValueError("history_quarantined")
+
+    latest, invalid = conn.execute("""
+        SELECT MAX(bar_date),
+               SUM(
+                   CASE WHEN adjusted IS NOT 1
+                   THEN 1 ELSE 0 END
+               )
+        FROM ohlcv
+        WHERE symbol=?
+    """, (symbol,)).fetchone()
+
+    session = required_session.isoformat()
+
+    if latest != session:
+        raise ValueError("cache_session_not_current")
+
+    if invalid:
+        raise ValueError("unadjusted_history")
+
+    ensure_binding_schema(conn)
+
+    digest = history_digest(conn, symbol)
+    revision = quarantine_revision(conn, symbol)
+
+    now = datetime.now(timezone.utc).isoformat()
+
+    conn.execute("""
+        INSERT INTO history_bindings (
+            symbol,
+            required_session,
+            attempt_id,
+            history_digest,
+            reconciliation_revision,
+            validated_at
+        )
+        VALUES (?,?,?,?,?,?)
+        ON CONFLICT(symbol) DO UPDATE SET
+            required_session=excluded.required_session,
+            attempt_id=excluded.attempt_id,
+            history_digest=excluded.history_digest,
+            reconciliation_revision=excluded.reconciliation_revision,
+            validated_at=excluded.validated_at
+    """, (
+        symbol,
+        session,
+        attempt_id,
+        digest,
+        revision,
+        now,
+    ))
+
+    record_event(
+        conn,
+        symbol,
+        "fresh",
+        session,
+        "completed_session_digest_validated",
+        attempt_id,
+    )
+
+    return HistoryBinding(
+        symbol,
+        session,
+        attempt_id,
+        digest,
+        revision,
+        now,
+    )
