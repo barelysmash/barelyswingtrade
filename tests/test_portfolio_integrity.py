@@ -2,6 +2,8 @@
 
 import pytest
 
+from tests.history_binding_fixtures import finish_fixture_refresh
+
 from app.data.database import init_db, connect
 from app.data.cache import upsert_bars
 
@@ -75,7 +77,7 @@ def create_position(db, opened=False):
 def mark_fresh(db):
     attempt = begin_refresh(db, "TEST", END)
 
-    finish_refresh(
+    finish_fixture_refresh(
         db, "TEST", END, attempt,
         success=True,
         reason="synthetic_refresh",
@@ -577,7 +579,7 @@ def test_pending_rejects_changed_dependency(
 
         attempt = begin_refresh(db, ticker, END)
 
-        finish_refresh(
+        finish_fixture_refresh(
             db, ticker, END, attempt,
             success=True,
             reason="synthetic",
@@ -632,7 +634,7 @@ def test_pending_dependency_contract(db, dependency_mode):
             upsert_bars(conn, ticker, bars())
 
         attempt = begin_refresh(db, ticker, END)
-        finish_refresh(
+        finish_fixture_refresh(
             db, ticker, END, attempt,
             success=True,
             reason="synthetic",

@@ -150,6 +150,10 @@ def finish_refresh(
             if latest != required_session.isoformat():
                 raise ValueError("cache_session_not_current")
 
+            raise RuntimeError(
+                "atomic_validation_required"
+            )
+
         record_event(
             conn,
             symbol,
@@ -161,12 +165,15 @@ def finish_refresh(
 
 
 def refresh_is_current(conn, symbol, required_session):
+    from app.data.history_binding import binding_reasons
+
     status = read_refresh_quality(conn, symbol)
 
     return (
         status.state == "fresh"
         and status.required_session
             == required_session.isoformat()
+        and not binding_reasons(conn, symbol, status)
     )
 
 

@@ -4,6 +4,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.history_binding_fixtures import finish_fixture_refresh
+
 from app.data.database import init_db
 from app.portfolio import (
     cancel_position,
@@ -360,7 +362,7 @@ def test_advance_open_positions_processes_each(
             tmp_db, symbol, required
         )
 
-        finish_refresh(
+        finish_fixture_refresh(
             tmp_db,
             symbol,
             required,

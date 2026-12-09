@@ -13,6 +13,7 @@ from app.data.reconciliation import (
 from app.data.refresh_quality import (
     read_refresh_quality,
 )
+from app.data.history_binding import binding_reasons
 
 
 @dataclass(frozen=True)
@@ -46,6 +47,11 @@ def evaluate_history(
             f"refresh_{refresh.state}"
         )
 
+    if refresh.state == "fresh":
+        reasons.extend(
+            binding_reasons(conn, symbol, refresh)
+        )
+
     if refresh.required_session != (
         required_session.isoformat()
     ):
@@ -54,7 +60,7 @@ def evaluate_history(
     row = conn.execute("""
         SELECT MAX(bar_date),
                SUM(
-                   CASE WHEN adjusted != 1
+                   CASE WHEN adjusted IS NOT 1
                    THEN 1 ELSE 0 END
                )
         FROM ohlcv

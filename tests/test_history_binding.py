@@ -195,3 +195,244 @@ def test_superseded_attempt_cannot_publish_receipt(db):
         refresh = read_refresh_quality(conn, "TEST")
         assert refresh.attempt_id == 2
         assert refresh.state == "refreshing"
+
+
+def safety(db):
+    from app.data.decision_safety import evaluate_history
+
+    with connect(db) as conn:
+        return evaluate_history(conn, "TEST", END)
+
+
+def mutate_old_volume(db):
+    with connect(db) as conn:
+        conn.execute("""
+            UPDATE ohlcv
+            SET volume=volume+1
+            WHERE symbol='TEST'
+              AND bar_date=(
+                  SELECT MIN(bar_date)
+                  FROM ohlcv WHERE symbol='TEST'
+              )
+        """)
+
+
+def test_matching_receipt_authorizes_history(db):
+    run(db, FakeProvider(bars()))
+    assert safety(db).allowed
+
+
+def test_older_mutation_blocks_decision(db):
+    run(db, FakeProvider(bars()))
+    mutate_old_volume(db)
+
+    decision = safety(db)
+
+    assert not decision.allowed
+    assert "history_binding_digest_mismatch" in decision.reasons
+
+
+def test_incremental_refresh_cannot_rebless_mutation(db):
+    run(db, FakeProvider(bars()))
+
+    original_receipt = binding(db)
+
+    mutate_old_volume(db)
+    altered = read_snapshot(db, "TEST")
+
+    with pytest.raises(
+        RuntimeError,
+        match="history_binding_digest_mismatch",
+    ):
+        run(db, FakeProvider(bars()))
+
+    assert binding(db) == original_receipt
+
+    assert read_snapshot(
+        db, "TEST"
+    ).digest == altered.digest
+
+    assert not safety(db).allowed
+
+    with connect(db) as conn:
+        assert read_refresh_quality(
+            conn, "TEST"
+        ).state == "failed"
+
+
+def test_revision_change_blocks_old_receipt(db):
+    from app.data.reconciliation import set_quality
+
+    run(db, FakeProvider(bars()))
+
+    with connect(db) as conn:
+        set_quality(
+            conn,
+            "TEST",
+            "verified",
+            "synthetic_new_revision",
+        )
+
+    decision = safety(db)
+
+    assert not decision.allowed
+    assert "history_binding_revision_mismatch" in decision.reasons
+
+
+def test_revision_change_cannot_rebind_incrementally(db):
+    from app.data.reconciliation import set_quality
+
+    run(db, FakeProvider(bars()))
+
+    with connect(db) as conn:
+        set_quality(
+            conn, "TEST", "verified",
+            "synthetic_new_revision",
+        )
+
+    previous = binding(db)
+
+    with pytest.raises(
+        RuntimeError,
+        match="history_binding_revision_mismatch",
+    ):
+        run(db, FakeProvider(bars()))
+
+    assert binding(db) == previous
+
+
+def test_attempt_mismatch_blocks_decision(db):
+    run(db, FakeProvider(bars()))
+
+    with connect(db) as conn:
+        conn.execute("""
+            UPDATE refresh_quality
+            SET attempt_id=attempt_id+1
+            WHERE symbol='TEST'
+        """)
+
+    decision = safety(db)
+
+    assert not decision.allowed
+    assert "history_binding_attempt_mismatch" in decision.reasons
+
+
+def test_missing_receipt_blocks_legacy_freshness(db):
+    run(db, FakeProvider(bars()))
+
+    with connect(db) as conn:
+        conn.execute("""
+            DELETE FROM history_bindings
+            WHERE symbol='TEST'
+        """)
+
+    decision = safety(db)
+
+    assert not decision.allowed
+    assert "history_binding_missing" in decision.reasons
+
+
+def test_standalone_success_cannot_publish_freshness(db):
+    from app.data.refresh_quality import finish_refresh
+
+    run(db, FakeProvider(bars()))
+
+    attempt = begin_refresh(db, "TEST", END)
+
+    with pytest.raises(
+        RuntimeError,
+        match="atomic_validation_required",
+    ):
+        finish_refresh(
+            db, "TEST", END, attempt,
+            success=True,
+            reason="unvalidated_success",
+        )
+
+    assert not safety(db).allowed
+
+
+def test_refresh_current_requires_matching_digest(db):
+    from app.data.refresh_quality import refresh_is_current
+
+    run(db, FakeProvider(bars()))
+
+    with connect(db) as conn:
+        assert refresh_is_current(conn, "TEST", END)
+
+    mutate_old_volume(db)
+
+    with connect(db) as conn:
+        assert not refresh_is_current(conn, "TEST", END)
+
+
+def test_approved_replacement_requires_new_refresh(db):
+    from app.data.reconciliation_service import (
+        apply_validated_replacement,
+    )
+    from app.data.reconciliation import set_quality
+
+    run(db, FakeProvider(bars()))
+
+    with connect(db) as conn:
+        set_quality(
+            conn,
+            "TEST",
+            "quarantined",
+            "synthetic_replacement_review",
+        )
+
+    replacement = rescale(bars(), 4)
+
+    apply_validated_replacement(
+        db,
+        read_snapshot(db, "TEST"),
+        replacement,
+        evidence={"fixture": "synthetic_review"},
+        validator=lambda *_: True,
+    )
+
+    reviewed = binding(db)
+
+    assert reviewed.attempt_id == 0
+    assert not safety(db).allowed
+
+    run(db, FakeProvider(replacement))
+
+    assert binding(db).attempt_id > 0
+    assert safety(db).allowed
+
+
+def test_reviewed_replacement_mutation_is_blocked(db):
+    from app.data.reconciliation_service import (
+        apply_validated_replacement,
+    )
+    from app.data.reconciliation import set_quality
+
+    run(db, FakeProvider(bars()))
+
+    with connect(db) as conn:
+        set_quality(
+            conn, "TEST", "quarantined",
+            "synthetic_review",
+        )
+
+    replacement = rescale(bars(), 4)
+
+    apply_validated_replacement(
+        db,
+        read_snapshot(db, "TEST"),
+        replacement,
+        evidence={"fixture": "synthetic_review"},
+        validator=lambda *_: True,
+    )
+
+    mutate_old_volume(db)
+
+    with pytest.raises(
+        RuntimeError,
+        match="history_binding_digest_mismatch",
+    ):
+        run(db, FakeProvider(replacement))
+
+    assert not safety(db).allowed

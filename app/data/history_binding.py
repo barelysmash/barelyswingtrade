@@ -159,3 +159,103 @@ def complete_validated_refresh(
         revision,
         now,
     )
+
+
+def binding_reasons(conn, symbol, refresh):
+    """Explain why a freshness receipt cannot authorize decisions."""
+
+    receipt = read_history_binding(conn, symbol)
+
+    if receipt is None:
+        return ("history_binding_missing",)
+
+    reasons = []
+
+    if receipt.required_session != refresh.required_session:
+        reasons.append("history_binding_session_mismatch")
+
+    if (
+        receipt.attempt_id <= 0
+        or receipt.attempt_id != refresh.attempt_id
+    ):
+        reasons.append("history_binding_attempt_mismatch")
+
+    if receipt.history_digest != history_digest(conn, symbol):
+        reasons.append("history_binding_digest_mismatch")
+
+    if receipt.reconciliation_revision != quarantine_revision(
+        conn, symbol
+    ):
+        reasons.append("history_binding_revision_mismatch")
+
+    return tuple(reasons)
+
+
+def require_intact_history(conn, symbol):
+    """Do not let incremental refresh bless altered older history."""
+
+    if not conn.in_transaction:
+        raise RuntimeError("transaction_required")
+
+    receipt = read_history_binding(conn, symbol)
+
+    if receipt is None:
+        # Existing legacy-history policy.
+        # Initial trust migration is handled separately.
+        return
+
+    if receipt.history_digest != history_digest(conn, symbol):
+        raise RuntimeError("history_binding_digest_mismatch")
+
+    if receipt.reconciliation_revision != quarantine_revision(
+        conn, symbol
+    ):
+        raise RuntimeError("history_binding_revision_mismatch")
+
+
+def anchor_reviewed_replacement(conn, symbol):
+    """Establish an approved replacement basis, not freshness.
+
+    Attempt zero explicitly denotes a reviewed history that
+    still requires a successful guarded refresh.
+    """
+
+    if not conn.in_transaction:
+        raise RuntimeError("transaction_required")
+
+    if quality_state(conn, symbol) != "verified":
+        raise ValueError("replacement_not_verified")
+
+    session = conn.execute("""
+        SELECT MAX(bar_date) FROM ohlcv WHERE symbol=?
+    """, (symbol,)).fetchone()[0]
+
+    if session is None:
+        raise ValueError("empty_replacement_history")
+
+    ensure_binding_schema(conn)
+
+    conn.execute("""
+        INSERT INTO history_bindings (
+            symbol,
+            required_session,
+            attempt_id,
+            history_digest,
+            reconciliation_revision,
+            validated_at
+        )
+        VALUES (?,?,?,?,?,?)
+        ON CONFLICT(symbol) DO UPDATE SET
+            required_session=excluded.required_session,
+            attempt_id=excluded.attempt_id,
+            history_digest=excluded.history_digest,
+            reconciliation_revision=excluded.reconciliation_revision,
+            validated_at=excluded.validated_at
+    """, (
+        symbol,
+        session,
+        0,
+        history_digest(conn, symbol),
+        quarantine_revision(conn, symbol),
+        datetime.now(timezone.utc).isoformat(),
+    ))

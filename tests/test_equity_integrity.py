@@ -2,6 +2,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.history_binding_fixtures import finish_fixture_refresh
+
 from app.api.equity_logic import (
     OpenMark, compute_equity, live_equity,
 )
@@ -137,7 +139,7 @@ def test_automated_admission_guard(
             upsert_bars(conn, ticker, bars())
 
         attempt = begin_refresh(db, ticker, END)
-        finish_refresh(
+        finish_fixture_refresh(
             db, ticker, END, attempt,
             success=True, reason="synthetic",
         )
@@ -195,7 +197,7 @@ def test_persisted_capacity_enforced(db):
             upsert_bars(conn, ticker, bars())
 
         attempt = begin_refresh(db, ticker, END)
-        finish_refresh(
+        finish_fixture_refresh(
             db, ticker, END, attempt,
             success=True, reason="synthetic",
         )
@@ -272,7 +274,7 @@ def test_atomic_risk_admission(db, monkeypatch, mode, expected):
 
         attempt = begin_refresh(db, ticker, END)
 
-        finish_refresh(
+        finish_fixture_refresh(
             db, ticker, END, attempt,
             success=True, reason="synthetic",
         )
@@ -351,7 +353,7 @@ def test_atomic_admission_blocks_daily_loss(db, monkeypatch):
 
         attempt = begin_refresh(db, ticker, END)
 
-        finish_refresh(
+        finish_fixture_refresh(
             db, ticker, END, attempt,
             success=True, reason="synthetic",
         )

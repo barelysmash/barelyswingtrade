@@ -150,6 +150,10 @@ def reconcile_incremental(
                 requires_full_refresh=True,
             )
 
+        from app.data.history_binding import require_intact_history
+
+        require_intact_history(conn, symbol)
+
         if assessment.status == "mismatch":
             set_quality(
                 conn,
@@ -294,6 +298,10 @@ def apply_validated_replacement(
             "validated_full_history_replacement",
             evidence,
         )
+
+        from app.data.history_binding import anchor_reviewed_replacement
+
+        anchor_reviewed_replacement(conn, symbol)
 
         if transaction_complete is not None:
             transaction_complete(conn)
