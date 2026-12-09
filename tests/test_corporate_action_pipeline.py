@@ -1,0 +1,384 @@
+import json
+import sqlite3
+
+from contextlib import closing
+from datetime import timedelta
+
+import pytest
+
+from app.scripts import corporate_actions as pipeline
+
+from tests.test_corporate_action_worker import NOW
+
+
+@pytest.fixture
+def workspace(tmp_path, monkeypatch):
+
+    database = tmp_path / "history.db"
+    state = tmp_path / "state"
+
+    with closing(sqlite3.connect(database)) as conn:
+
+        conn.executescript("""
+            CREATE TABLE paper_positions (
+                position_id INTEGER PRIMARY KEY,
+                symbol TEXT,
+                status TEXT,
+                opened_at_bar TEXT,
+                shares INTEGER,
+                shares_remaining INTEGER
+            );
+
+            CREATE TABLE position_basis_holds (
+                position_id INTEGER PRIMARY KEY,
+                symbol TEXT,
+                reason TEXT
+            );
+
+            CREATE TABLE history_quality (
+                symbol TEXT PRIMARY KEY,
+                state TEXT,
+                reason TEXT
+            );
+        """)
+
+        conn.commit()
+
+    monkeypatch.setattr(
+        pipeline,
+        "corporate_action_scope",
+        lambda db: ("SPY", "UNH"),
+    )
+
+    return database, state
+
+
+def empty_transport(params):
+
+    return json.dumps({
+        "corporate_actions": {},
+        "next_page_token": None,
+    }).encode("utf-8")
+
+
+def discover(workspace, **overrides):
+
+    options = {
+        "mode": "discover",
+        "source": "synthetic",
+        "now": NOW,
+        "transport_factory": lambda: empty_transport,
+    }
+
+    options.update(overrides)
+
+    return pipeline.run_pipeline(
+        *workspace,
+        **options,
+    )
+
+
+def worker(workspace, **overrides):
+
+    def unexpected_audit(*args, **kwargs):
+
+        pytest.fail("No jobs should be executed")
+
+    options = {
+        "mode": "worker",
+        "source": "synthetic",
+        "now": NOW,
+        "audit_runner": unexpected_audit,
+    }
+
+    options.update(overrides)
+
+    return pipeline.run_pipeline(
+        *workspace,
+        **options,
+    )
+
+
+def test_deterministic_scope_batching():
+
+    scope = [
+        f"T{i:03d}"
+        for i in range(205)
+    ]
+
+    chunks = pipeline.split_scope(
+        reversed(scope)
+    )
+
+    assert list(map(len, chunks)) == [100, 100, 5]
+
+    assert [
+        symbol
+        for chunk in chunks
+        for symbol in chunk
+    ] == scope
+
+
+def test_scope_budget_rejected():
+
+    with pytest.raises(
+        pipeline.PipelineError,
+        match="discovery_scope_budget_exceeded",
+    ):
+
+        pipeline.split_scope(
+            f"T{i:03d}"
+            for i in range(401)
+        )
+
+
+def test_duplicate_scope_rejected():
+
+    with pytest.raises(
+        pipeline.PipelineError,
+        match="duplicate_discovery_symbol",
+    ):
+
+        pipeline.split_scope(("SPY", "SPY"))
+
+
+def test_empty_discovery_and_worker(workspace):
+
+    before = workspace[0].read_bytes()
+
+    receipt, code = discover(workspace)
+
+    assert code == 0
+    assert receipt["discovery_complete"] is True
+    assert receipt["unique_events_retrieved"] == 0
+
+    report, code = worker(workspace)
+
+    assert code == 0
+
+    assert (
+        report["worker_execution"]["attempts_executed"]
+        == 0
+    )
+
+    assert report["ready_jobs_remaining"] == 0
+
+    assert workspace[0].read_bytes() == before
+
+    assert report["replacement_authorized"] is False
+
+    assert (
+        report["position_adjustment_authorized"]
+        is False
+    )
+
+    assert report["trading_authorized"] is False
+
+
+def test_worker_requires_successful_discovery(workspace):
+
+    with pytest.raises(
+        pipeline.PipelineError,
+        match="successful_discovery_required",
+    ):
+
+        worker(workspace)
+
+
+def test_failed_discovery_invalidates_receipt(workspace):
+
+    discover(workspace)
+
+    def broken(params):
+
+        raise RuntimeError("synthetic failure")
+
+    with pytest.raises(RuntimeError):
+
+        discover(
+            workspace,
+            transport_factory=lambda: broken,
+        )
+
+    receipt = json.loads(
+        (workspace[1] / "latest-discovery.json")
+        .read_text()
+    )
+
+    assert receipt["status"] == "failed"
+    assert receipt["discovery_complete"] is False
+
+    with pytest.raises(
+        pipeline.PipelineError,
+        match="successful_discovery_required",
+    ):
+
+        worker(workspace)
+
+
+def test_scope_change_rejects_worker(
+    workspace,
+    monkeypatch,
+):
+
+    discover(workspace)
+
+    monkeypatch.setattr(
+        pipeline,
+        "corporate_action_scope",
+        lambda db: ("NVDA", "SPY", "UNH"),
+    )
+
+    with pytest.raises(
+        pipeline.PipelineError,
+        match="discovery_scope_or_session_mismatch",
+    ):
+
+        worker(workspace)
+
+
+def test_new_session_rejects_worker(workspace):
+
+    discover(workspace)
+
+    with pytest.raises(
+        pipeline.PipelineError,
+        match="discovery_scope_or_session_mismatch",
+    ):
+
+        worker(
+            workspace,
+            now=NOW + timedelta(days=1),
+        )
+
+
+def test_tampered_archive_rejects_worker(workspace):
+
+    receipt, _ = discover(workspace)
+
+    from pathlib import Path
+
+    archive = Path(
+        receipt["retrievals"][0]["archive_path"]
+    )
+
+    archive.write_text("{}")
+
+    with pytest.raises(
+        pipeline.PipelineError,
+        match="discovery_archive_fingerprint_mismatch",
+    ):
+
+        worker(workspace)
+
+
+def test_pipeline_lock_prevents_overlap(workspace):
+
+    workspace[1].mkdir()
+
+    with pipeline.pipeline_lock(workspace[1]):
+
+        with pytest.raises(
+            pipeline.PipelineError,
+            match="corporate_action_pipeline_busy",
+        ):
+
+            discover(workspace)
+
+
+def test_fixture_discovery_cannot_use_live_transport(
+    workspace,
+):
+
+    with pytest.raises(
+        pipeline.PipelineError,
+        match="fixture_transport_required",
+    ):
+
+        discover(
+            workspace,
+            transport_factory=None,
+        )
+
+
+def test_fixture_worker_cannot_use_live_audit(
+    workspace,
+):
+
+    with pytest.raises(
+        pipeline.PipelineError,
+        match="fixture_audit_runner_required",
+    ):
+
+        worker(
+            workspace,
+            audit_runner=None,
+        )
+
+
+def test_later_batch_failure_prevents_ingestion(
+    workspace,
+    monkeypatch,
+):
+
+    monkeypatch.setattr(
+        pipeline,
+        "corporate_action_scope",
+        lambda db: tuple(
+            f"T{i:03d}"
+            for i in range(101)
+        ),
+    )
+
+    calls = []
+
+    def transport(params):
+
+        calls.append(params)
+
+        if len(calls) == 2:
+            raise RuntimeError("second batch failed")
+
+        return empty_transport(params)
+
+    with pytest.raises(RuntimeError):
+
+        discover(
+            workspace,
+            transport_factory=lambda: transport,
+        )
+
+    assert len(calls) == 2
+
+    assert not (
+        workspace[1] / "registry.db"
+    ).exists()
+
+    assert not (
+        workspace[1] / "dispatch.db"
+    ).exists()
+
+
+def test_discovery_database_collision_rejected(
+    workspace,
+):
+
+    import os
+
+    workspace[1].mkdir()
+
+    os.link(
+        workspace[0],
+        workspace[1] / "registry.db",
+    )
+
+    before = workspace[0].read_bytes()
+
+    with pytest.raises(
+        pipeline.PipelineError,
+        match="pipeline_database_path_collision",
+    ):
+
+        discover(workspace)
+
+    assert workspace[0].read_bytes() == before
