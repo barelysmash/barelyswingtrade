@@ -111,12 +111,34 @@ def select_symbols(db_path, scope, requested=()):
         if len(symbols) != len(set(symbols)):
             raise ValueError("duplicate_audit_symbols")
 
+        # Active positions remain auditable even
+        # after removal from the universe registry.
         if not set(symbols).issubset(known):
-            raise ValueError("unknown_audit_symbol")
+
+            allowed = known | set(
+                select_symbols(db_path, "critical")
+            )
+
+            if not set(symbols).issubset(allowed):
+                raise ValueError("unknown_audit_symbol")
 
         return symbols
 
     raise ValueError("invalid_audit_scope")
+
+
+def corporate_action_scope(db_path):
+    """Include registry, benchmarks and active positions."""
+
+    registered = set(
+        select_symbols(db_path, "all")
+    )
+
+    critical = set(
+        select_symbols(db_path, "critical")
+    )
+
+    return tuple(sorted(registered | critical))
 
 
 def report_exit_code(report):
