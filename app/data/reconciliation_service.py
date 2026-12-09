@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import sqlite3
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 import pandas as pd
@@ -17,6 +17,7 @@ from app.data.replacement_evidence import quarantine_revision
 
 from app.data.cache import load_bars, upsert_bars
 from app.data.reconciliation import (
+    COLUMNS,
     assess_overlap,
     ensure_schema,
     history_digest,
@@ -38,6 +39,7 @@ class Snapshot:
     digest: str
     quality: str
     revision: int = 0
+    binding_present: bool = False
 
 
 @dataclass(frozen=True)
@@ -92,6 +94,8 @@ def read_snapshot(
         conn.execute("PRAGMA query_only=ON")
         conn.execute("BEGIN")
 
+        from app.data.history_binding import read_history_binding
+
         return Snapshot(
             symbol=symbol,
             history=load_bars(conn, symbol),
@@ -99,6 +103,10 @@ def read_snapshot(
             quality=quality_state(conn, symbol),
 
             revision=quarantine_revision(conn, symbol),
+            binding_present=(
+                read_history_binding(conn, symbol)
+                is not None
+            ),
         )
     finally:
         conn.close()
@@ -150,9 +158,54 @@ def reconcile_incremental(
                 requires_full_refresh=True,
             )
 
-        from app.data.history_binding import require_intact_history
+        from app.data.history_binding import (
+            read_history_binding,
+            require_intact_history,
+        )
 
         require_intact_history(conn, symbol)
+
+        # Any reconciliation that publishes a successful
+        # refresh receipt must fully validate an unbound
+        # existing history. Check binding presence again
+        # inside the write transaction to close the race
+        # between provider retrieval and persistence.
+        if (
+            transaction_complete is not None
+            and read_history_binding(conn, symbol) is None
+            and not snapshot.history.empty
+        ):
+            if (
+                incoming is None
+                or incoming.empty
+                or incoming.index[0] != snapshot.history.index[0]
+            ):
+                raise RuntimeError(
+                    "unbound_history_requires_full_validation"
+                )
+
+            if assessment.accepted:
+                provider_prefix = incoming.loc[
+                    :snapshot.history.index[-1],
+                    list(COLUMNS),
+                ]
+
+                try:
+                    pd.testing.assert_frame_equal(
+                        snapshot.history[list(COLUMNS)],
+                        provider_prefix,
+                        check_dtype=False,
+                        check_exact=True,
+                        check_freq=False,
+                        check_names=False,
+                    )
+                except AssertionError:
+                    assessment = replace(
+                        assessment,
+                        status="mismatch",
+                        reason="unbound_history_provider_mismatch",
+                        split_candidate=None,
+                    )
 
         if assessment.status == "mismatch":
             set_quality(

@@ -436,3 +436,212 @@ def test_reviewed_replacement_mutation_is_blocked(db):
         run(db, FakeProvider(replacement))
 
     assert not safety(db).allowed
+
+
+def delete_receipt(db):
+    with connect(db) as conn:
+        conn.execute("""
+            DELETE FROM history_bindings
+            WHERE symbol='TEST'
+        """)
+
+
+def test_legacy_cache_requires_complete_provider_history(db):
+    from app.data.cache import upsert_bars
+
+    with connect(db) as conn:
+        upsert_bars(conn, "TEST", bars())
+
+    assert binding(db) is None
+
+    provider = FakeProvider(bars())
+
+    outcome = run(db, provider)
+
+    assert len(provider.calls) == 1
+    assert provider.calls[0][1] == bars().index[0].date()
+    assert outcome.result.bars_written == 0
+    assert binding(db) is not None
+    assert safety(db).allowed
+
+
+def test_bound_history_uses_normal_incremental_overlap(db):
+    run(db, FakeProvider(bars()))
+
+    provider = FakeProvider(bars())
+
+    run(db, provider)
+
+    assert len(provider.calls) == 1
+    assert provider.calls[0][1] == bars().index[-5].date()
+    assert safety(db).allowed
+
+
+def test_deleted_receipt_requires_complete_revalidation(db):
+    run(db, FakeProvider(bars()))
+    delete_receipt(db)
+
+    assert not safety(db).allowed
+
+    provider = FakeProvider(bars())
+
+    run(db, provider)
+
+    assert provider.calls[0][1] == bars().index[0].date()
+    assert safety(db).allowed
+
+
+def test_deleted_receipt_cannot_hide_older_volume_mutation(db):
+    run(db, FakeProvider(bars()))
+
+    delete_receipt(db)
+    mutate_old_volume(db)
+
+    before = read_snapshot(db, "TEST")
+
+    outcome = run(db, FakeProvider(bars()))
+
+    assert outcome.result.state == "quarantined"
+    assert outcome.result.reason == (
+        "unbound_history_provider_mismatch"
+    )
+
+    assert outcome.replacement is not None
+
+    assert outcome.evidence["reason"] == (
+        "unbound_history_provider_mismatch"
+    )
+
+    assert binding(db) is None
+
+    assert read_snapshot(
+        db, "TEST"
+    ).digest == before.digest
+
+    assert not safety(db).allowed
+
+
+def test_unbound_price_revision_below_overlap_tolerance(db):
+    from app.data.cache import upsert_bars
+
+    modified = bars().copy()
+
+    modified.iloc[0, :4] *= 1.001
+
+    with connect(db) as conn:
+        upsert_bars(conn, "TEST", modified)
+
+    before = read_snapshot(db, "TEST")
+
+    outcome = run(db, FakeProvider(bars()))
+
+    assert outcome.result.state == "quarantined"
+
+    assert outcome.result.reason == (
+        "unbound_history_provider_mismatch"
+    )
+
+    assert read_snapshot(
+        db, "TEST"
+    ).digest == before.digest
+
+    assert binding(db) is None
+    assert not safety(db).allowed
+
+
+def test_unbound_missing_historical_session_requires_review(db):
+    run(db, FakeProvider(bars()))
+
+    delete_receipt(db)
+
+    missing_date = bars().index[1].date().isoformat()
+
+    with connect(db) as conn:
+        conn.execute("""
+            DELETE FROM ohlcv
+            WHERE symbol='TEST' AND bar_date=?
+        """, (missing_date,))
+
+    before = read_snapshot(db, "TEST")
+
+    outcome = run(db, FakeProvider(bars()))
+
+    assert outcome.result.state == "quarantined"
+    assert outcome.replacement is not None
+    assert len(outcome.replacement) == len(bars())
+
+    assert read_snapshot(
+        db, "TEST"
+    ).digest == before.digest
+
+    assert binding(db) is None
+
+
+def test_receipt_deleted_during_incremental_fetch(db):
+    run(db, FakeProvider(bars()))
+
+    previous = read_snapshot(db, "TEST")
+
+    class DeleteReceiptProvider(FakeProvider):
+        def fetch_daily_bars(self, *args):
+            response = super().fetch_daily_bars(*args)
+            delete_receipt(db)
+            return response
+
+    with pytest.raises(
+        RuntimeError,
+        match="unbound_history_requires_full_validation",
+    ):
+        run(db, DeleteReceiptProvider(bars()))
+
+    assert read_snapshot(
+        db, "TEST"
+    ).digest == previous.digest
+
+    assert binding(db) is None
+    assert not safety(db).allowed
+
+    with connect(db) as conn:
+        assert read_refresh_quality(
+            conn, "TEST"
+        ).state == "failed"
+
+
+def test_new_symbol_can_establish_initial_receipt(db):
+    with connect(db) as conn:
+        conn.execute("""
+            DELETE FROM ohlcv WHERE symbol='TEST'
+        """)
+
+    assert binding(db) is None
+
+    outcome = run(db, FakeProvider(bars()))
+
+    assert outcome.result.bars_written == len(bars())
+    assert binding(db) is not None
+    assert safety(db).allowed
+
+
+def test_unbound_mismatch_persists_review_candidate(db):
+    from app.data.reconciliation_store import list_candidates
+
+    run(db, FakeProvider(bars()))
+
+    delete_receipt(db)
+    mutate_old_volume(db)
+
+    outcome = run(db, FakeProvider(bars()))
+
+    assert outcome.result.state == "quarantined"
+
+    pending = list_candidates(db, "pending")
+
+    candidates = [
+        row for row in pending
+        if row["symbol"] == "TEST"
+    ]
+
+    assert len(candidates) == 1
+
+    assert binding(db) is None
+    assert not safety(db).allowed

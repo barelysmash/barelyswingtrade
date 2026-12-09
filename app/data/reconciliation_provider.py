@@ -64,6 +64,13 @@ def fetch_and_reconcile(
 
     start = refresh_start(snapshot, default_start)
 
+    if (
+        transaction_complete is not None
+        and not snapshot.binding_present
+        and not snapshot.history.empty
+    ):
+        start = snapshot.history.index[0].date()
+
     if not snapshot.history.empty:
         if end < snapshot.history.index[-1].date():
             raise ValueError("requested_end_precedes_cache")
@@ -154,7 +161,11 @@ def fetch_and_reconcile(
         "adjustment": "all",
         "symbol": symbol,
         "original_digest": current.digest,
-        "reason": assessment.reason,
+        "reason": (
+            result.reason
+            if result.reason == "unbound_history_provider_mismatch"
+            else assessment.reason
+        ),
         "price_ratio": assessment.price_ratio,
         "split_candidate": assessment.split_candidate,
         "start": full_start.isoformat(),

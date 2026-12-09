@@ -200,8 +200,9 @@ def require_intact_history(conn, symbol):
     receipt = read_history_binding(conn, symbol)
 
     if receipt is None:
-        # Existing legacy-history policy.
-        # Initial trust migration is handled separately.
+        # The receipt-publishing reconciliation path
+        # requires full-history provider equality before
+        # accepting an unbound existing cache.
         return
 
     if receipt.history_digest != history_digest(conn, symbol):
