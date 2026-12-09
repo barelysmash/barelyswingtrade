@@ -25,7 +25,7 @@ from app.data.corporate_actions import (
 
 
 APPLICATION_ID = 0x42534451
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SOURCES = {
     "provider",
@@ -85,6 +85,34 @@ SCHEMA = (
     ON dispatch_jobs(eligibility, execution_state)
     """,
 )
+
+
+ATTEMPT_SCHEMA = """
+CREATE TABLE dispatch_attempts (
+    identity TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    symbol TEXT NOT NULL,
+    attempt INTEGER NOT NULL CHECK(attempt > 0),
+    required_session TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    outcome TEXT NOT NULL CHECK(
+        outcome IN (
+            'running', 'clean', 'different',
+            'inconclusive', 'error',
+            'interrupted', 'stale'
+        )
+    ),
+    report_path TEXT,
+    report_sha256 TEXT,
+    error_type TEXT,
+    PRIMARY KEY(identity, revision, symbol, attempt),
+    FOREIGN KEY(identity, revision, symbol)
+        REFERENCES dispatch_jobs(identity, revision, symbol)
+)
+"""
+
+SCHEMA += (ATTEMPT_SCHEMA,)
 
 
 def read_registry_snapshot(registry_path, source):
@@ -157,7 +185,7 @@ def read_registry_snapshot(registry_path, source):
         return dict(events)
 
 
-def validate_dispatch(conn):
+def validate_dispatch(conn, version=SCHEMA_VERSION):
 
     if conn.execute(
         "PRAGMA application_id"
@@ -167,7 +195,7 @@ def validate_dispatch(conn):
 
     if conn.execute(
         "PRAGMA user_version"
-    ).fetchone()[0] != SCHEMA_VERSION:
+    ).fetchone()[0] != version:
 
         raise DispatchError("unsupported_dispatch_schema")
 
@@ -181,11 +209,16 @@ def validate_dispatch(conn):
         """)
     }
 
-    if tables != {
+    expected = {
         "dispatch_meta",
         "dispatch_events",
         "dispatch_jobs",
-    }:
+    }
+
+    if version == 2:
+        expected.add("dispatch_attempts")
+
+    if tables != expected:
         raise DispatchError("unexpected_dispatch_tables")
 
 
@@ -224,10 +257,56 @@ def connect_dispatch(path):
 
     try:
 
+        conn.execute("PRAGMA foreign_keys=ON")
+
         if not created:
-            validate_dispatch(conn)
+
+            # Establish database identity before
+            # evaluating schema compatibility.
+            application_id = conn.execute(
+                "PRAGMA application_id"
+            ).fetchone()[0]
+
+            if application_id != APPLICATION_ID:
+
+                raise DispatchError(
+                    "not_dispatch_database"
+                )
+
+            version = conn.execute(
+                "PRAGMA user_version"
+            ).fetchone()[0]
+
+            if version not in (1, SCHEMA_VERSION):
+                raise DispatchError(
+                    "unsupported_dispatch_schema"
+                )
+
+            validate_dispatch(conn, version)
 
         conn.execute("BEGIN IMMEDIATE")
+
+        if not created:
+
+            version = conn.execute(
+                "PRAGMA user_version"
+            ).fetchone()[0]
+
+            validate_dispatch(conn, version)
+
+            if version == 1:
+
+                conn.execute(ATTEMPT_SCHEMA)
+
+                conn.execute(
+                    f"PRAGMA user_version={SCHEMA_VERSION}"
+                )
+
+            elif version != SCHEMA_VERSION:
+
+                raise DispatchError(
+                    "unsupported_dispatch_schema"
+                )
 
         if created:
 
