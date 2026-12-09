@@ -1,0 +1,12 @@
+[Unit]
+Description=Daily BarelySwingTrade critical history audit
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 17:15:00 America/Chicago
+Persistent=true
+AccuracySec=1min
+RandomizedDelaySec=30s
+Unit=barelyswing-history-audit@critical.service
+
+[Install]
+WantedBy=timers.target

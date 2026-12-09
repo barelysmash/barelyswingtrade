@@ -24,6 +24,7 @@ from pathlib import Path
 
 from app.data.alpaca_client import client_from_settings
 from app.data.history_audit import audit_history
+from app.data.history_audit_retention import prune_archives
 from app.data.session_integrity import completed_session
 from app.data.universe import load_registry
 
@@ -195,7 +196,11 @@ def run_audit(
     requested=(),
     now=None,
     client_factory=None,
+    prune=False,
 ):
+    if prune and scope not in ("critical", "all"):
+        raise ValueError("explicit_reports_are_not_pruned")
+
     db_path = Path(db_path).resolve()
     report_dir = Path(report_dir).resolve()
 
@@ -284,6 +289,16 @@ def run_audit(
             report,
         )
 
+        if prune:
+            retention = prune_archives(
+                report_dir, scope
+            )
+
+            print(
+                "AUDIT_ARCHIVES_PRUNED="
+                + str(retention["archives_removed"])
+            )
+
         return destination, report, code
 
 
@@ -305,6 +320,15 @@ def main(argv=None):
         "--report-dir",
         required=True,
         type=Path,
+    )
+
+    parser.add_argument(
+        "--prune",
+        action="store_true",
+        help=(
+            "Apply retention to scheduled audit "
+            "archives after successful report publication"
+        ),
     )
 
     selection = parser.add_mutually_exclusive_group(
@@ -330,6 +354,7 @@ def main(argv=None):
             args.report_dir,
             scope=args.scope or "explicit",
             requested=args.symbols or (),
+            prune=args.prune,
         )
     except Exception as exc:
         # Do not expose raw provider exceptions,
@@ -371,6 +396,25 @@ def main(argv=None):
         "VOLUME_CHANGED_ROWS="
         + str(report["total_volume_changed_rows"])
     )
+    print(
+        "REVIEW_REQUIRED_SYMBOLS="
+        + json.dumps(report["review_required_symbols"])
+    )
+
+    print(
+        "RETRY_REQUIRED_SYMBOLS="
+        + json.dumps(report["retry_required_symbols"])
+    )
+
+    print(
+        "NONCURRENT_OR_UNAVAILABLE_SYMBOLS="
+        + json.dumps([
+            row["symbol"]
+            for row in report["results"]
+            if row.get("cache_session_current") is not True
+        ])
+    )
+
     print("REPORT=" + str(destination))
     print("OUTCOME=" + report["outcome"])
 
