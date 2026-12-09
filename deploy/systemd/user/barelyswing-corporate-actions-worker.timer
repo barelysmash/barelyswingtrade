@@ -1,0 +1,12 @@
+[Unit]
+Description=Weekday bounded corporate-action audit and exposure assessment
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 17..21:45:00 America/Chicago
+Persistent=true
+AccuracySec=1min
+RandomizedDelaySec=30s
+Unit=barelyswing-corporate-actions-worker.service
+
+[Install]
+WantedBy=timers.target

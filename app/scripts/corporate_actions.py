@@ -18,6 +18,8 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from app.data.corporate_actions import canonical_json
+
 from app.data.corporate_action_dispatch import (
     read_jobs,
     read_registry_snapshot,
@@ -79,6 +81,18 @@ def fingerprint(path):
 
     return hashlib.sha256(
         path.read_bytes()
+    ).hexdigest()
+
+
+def registry_revision_fingerprint(path, source):
+    """Bind discovery to normalized registry revisions."""
+
+    snapshot = read_registry_snapshot(
+        path, source
+    )
+
+    return hashlib.sha256(
+        canonical_json(snapshot).encode("utf-8")
     ).hexdigest()
 
 
@@ -349,6 +363,11 @@ def execute_discovery(
             "batches": len(batches),
             "unique_events_retrieved": unique_events,
             "registry_events": dispatch["events"],
+            "registry_revision_sha256": (
+                registry_revision_fingerprint(
+                    paths["registry"], source
+                )
+            ),
             "dispatch_jobs": dispatch["jobs"],
             "dispatchable_jobs": (
                 dispatch["dispatchable_jobs"]
@@ -507,6 +526,18 @@ def verify_discovery(
             "discovery_event_count_mismatch"
         )
 
+    actual_registry = registry_revision_fingerprint(
+        paths["registry"], source
+    )
+
+    if (
+        actual_registry
+        != receipt.get("registry_revision_sha256")
+    ):
+        raise PipelineError(
+            "discovery_registry_revision_mismatch"
+        )
+
     return receipt
 
 
@@ -576,6 +607,16 @@ def execute_worker(
                 "worker_scope_or_session_changed"
             )
 
+        if (
+            registry_revision_fingerprint(
+                paths["registry"], source
+            )
+            != receipt["registry_revision_sha256"]
+        ):
+            raise PipelineError(
+                "registry_changed_during_worker"
+            )
+
         exposure = assess_exposure(
             paths["registry"],
             paths["dispatch"],
@@ -609,6 +650,40 @@ def execute_worker(
             for job in jobs
         )
 
+        completed_ready = {
+            (
+                job["identity"],
+                job["revision"],
+                job["symbol"],
+            )
+            for job in jobs
+            if job["eligibility"] == "ready"
+            and job["execution_state"] == "completed"
+        }
+
+        # A completed job without an intact audit artifact
+        # must not produce a successful clean outcome.
+        # Prior-session reports remain historical evidence.
+        invalid_completed_evidence = [
+            {
+                "identity": result["identity"],
+                "revision": result["revision"],
+                "symbol": result["symbol"],
+                "reason": result["audit_evidence"]["status"],
+            }
+            for result in exposure["results"]
+            if (
+                result["identity"],
+                result["revision"],
+                result["symbol"],
+            ) in completed_ready
+            and result["audit_evidence"]["status"]
+            not in (
+                "verified_report",
+                "prior_session_report",
+            )
+        ]
+
         outcomes = {
             result["outcome"]
             for result in execution["results"]
@@ -626,6 +701,7 @@ def execute_worker(
         if (
             outcomes - {"clean", "different"}
             or ready_remaining
+            or invalid_completed_evidence
         ):
             code = 3
 
@@ -654,6 +730,9 @@ def execute_worker(
             "worker_execution": execution,
             "ready_jobs_remaining": ready_remaining,
             "manual_review_jobs": review_jobs,
+            "invalid_completed_evidence": (
+                invalid_completed_evidence
+            ),
             "exposure_report": str(exposure_path),
             "exposure_sha256": fingerprint(exposure_path),
             "matched_active_positions": (
@@ -888,6 +967,8 @@ def main(argv=None):
             "EXPOSURE_REPORT="
             + report["exposure_report"]
         )
+
+    print("EXIT_CODE=" + str(code))
 
     print("HISTORY_REPLACEMENT_AUTHORIZED=false")
     print("POSITION_ADJUSTMENT_AUTHORIZED=false")

@@ -1,0 +1,17 @@
+[Unit]
+Description=BarelySwingTrade corporate-action discovery and evidence archival
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/apps/barelyswingtrade/backend
+ExecStartPre=/usr/bin/mkdir -p %h/.local/state/barelyswingtrade
+ExecStart=/usr/bin/flock -w 600 -E 75 %h/.local/state/barelyswingtrade/audit-provider.lock %h/apps/barelyswingtrade/backend/.venv/bin/python -m app.scripts.corporate_actions discover --db %h/apps/barelyswingtrade/backend/data/barelyswingtrade.db --state-dir %h/.local/state/barelyswingtrade/corporate-actions
+Environment=PYTHONUNBUFFERED=1
+UMask=0077
+Nice=10
+NoNewPrivileges=true
+TimeoutStartSec=15min
+TimeoutStopSec=30s
+KillMode=control-group
+StandardOutput=journal
+StandardError=journal

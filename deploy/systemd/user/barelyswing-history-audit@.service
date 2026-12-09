@@ -4,12 +4,15 @@ Description=BarelySwingTrade read-only historical audit (%i)
 [Service]
 Type=oneshot
 WorkingDirectory=%h/apps/barelyswingtrade/backend
-ExecStart=%h/apps/barelyswingtrade/backend/.venv/bin/python -m app.scripts.history_audit --db %h/apps/barelyswingtrade/backend/data/barelyswingtrade.db --report-dir %h/.local/state/barelyswingtrade/history-audits --scope %i --prune
+ExecStartPre=/usr/bin/mkdir -p %h/.local/state/barelyswingtrade
+ExecStart=/usr/bin/flock -w 600 -E 75 %h/.local/state/barelyswingtrade/audit-provider.lock %h/apps/barelyswingtrade/backend/.venv/bin/python -m app.scripts.history_audit --db %h/apps/barelyswingtrade/backend/data/barelyswingtrade.db --report-dir %h/.local/state/barelyswingtrade/history-audits --scope %i --prune
 Environment=PYTHONUNBUFFERED=1
 UMask=0077
 Nice=10
 NoNewPrivileges=true
-TimeoutStartSec=30min
+TimeoutStartSec=40min
+TimeoutStopSec=30s
+KillMode=control-group
 SuccessExitStatus=2 3
 StandardOutput=journal
 StandardError=journal

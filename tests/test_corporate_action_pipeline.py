@@ -382,3 +382,131 @@ def test_discovery_database_collision_rejected(
         discover(workspace)
 
     assert workspace[0].read_bytes() == before
+
+
+def test_registry_revision_change_rejects_worker(
+    workspace,
+):
+
+    from tests.test_corporate_action_dispatch import (
+        append_event,
+    )
+
+    receipt, _ = discover(workspace)
+
+    assert len(
+        receipt["registry_revision_sha256"]
+    ) == 64
+
+    append_event(
+        workspace[1] / "registry.db",
+        symbol="SPY",
+        source="synthetic",
+    )
+
+    with pytest.raises(
+        pipeline.PipelineError,
+        match="discovery_registry_revision_mismatch",
+    ):
+
+        worker(workspace)
+
+
+def test_receipt_without_registry_binding_rejected(
+    workspace,
+):
+
+    discover(workspace)
+
+    path = workspace[1] / "latest-discovery.json"
+
+    receipt = json.loads(path.read_text())
+
+    del receipt["registry_revision_sha256"]
+
+    path.write_text(json.dumps(receipt))
+
+    with pytest.raises(
+        pipeline.PipelineError,
+        match="discovery_registry_revision_mismatch",
+    ):
+
+        worker(workspace)
+
+
+def test_missing_completed_report_is_inconclusive(
+    workspace,
+):
+
+    from pathlib import Path
+
+    from tests.test_corporate_action_worker import (
+        fake_audit,
+    )
+
+    def transport(params):
+
+        return json.dumps({
+            "corporate_actions": {
+                "cash_dividends": [{
+                    "id": "missing-report-test",
+                    "symbol": "SPY",
+                    "process_date": "2026-12-08",
+                    "ex_date": "2026-12-07",
+                    "rate": 1.0,
+                }],
+            },
+            "next_page_token": None,
+        }).encode("utf-8")
+
+    discover(
+        workspace,
+        transport_factory=lambda: transport,
+    )
+
+    def runner(*args, **kwargs):
+
+        destination, report, code = fake_audit(
+            *args,
+            **kwargs,
+        )
+
+        report["total_price_changed_rows"] = 0
+        report["total_volume_changed_rows"] = 0
+
+        destination.write_text(
+            json.dumps(report)
+        )
+
+        return destination, report, code
+
+    first, code = worker(
+        workspace,
+        audit_runner=runner,
+    )
+
+    assert code == 0
+
+    result = first["worker_execution"]["results"][0]
+
+    Path(result["report_path"]).unlink()
+
+    second, code = worker(workspace)
+
+    assert code == 3
+
+    assert second[
+        "worker_execution"
+    ]["attempts_executed"] == 0
+
+    assert len(
+        second["invalid_completed_evidence"]
+    ) == 1
+
+    assert second[
+        "invalid_completed_evidence"
+    ][0]["symbol"] == "SPY"
+
+    assert second[
+        "position_adjustment_authorized"
+    ] is False
