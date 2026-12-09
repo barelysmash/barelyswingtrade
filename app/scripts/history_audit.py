@@ -356,6 +356,14 @@ def main(argv=None):
         + json.dumps(report["status_counts"])
     )
     print(
+        "CLASSIFICATION_COUNTS="
+        + json.dumps(report["classification_counts"])
+    )
+    print(
+        "REVIEW_PRIORITY_COUNTS="
+        + json.dumps(report["review_priority_counts"])
+    )
+    print(
         "PRICE_CHANGED_ROWS="
         + str(report["total_price_changed_rows"])
     )

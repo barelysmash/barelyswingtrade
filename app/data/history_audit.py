@@ -19,6 +19,11 @@ from app.data.reconciliation import (
 
 from app.data.reconciliation_service import read_snapshot
 
+from app.data.history_audit_classification import (
+    classify_difference,
+    classify_inconclusive,
+)
+
 from app.data.session_integrity import (
     validate_session_coverage,
 )
@@ -57,8 +62,15 @@ def audit_symbol(
     }
 
     def finish(status, **fields):
+        classification = (
+            classify_inconclusive(status)
+            if status not in ("match", "different")
+            else {}
+        )
+
         return {
             **result,
+            **classification,
             **fields,
             "status": status,
             "finished_at": utc_now(),
@@ -201,8 +213,16 @@ def audit_symbol(
             for stamp in index
         ]
 
+    classification = classify_difference(
+        old,
+        new,
+        cached_only_count=len(cached_only),
+        provider_only_count=len(provider_only),
+    )
+
     return finish(
         "different" if differences else "match",
+        **classification,
         provider_rows=len(incoming),
         common_rows=len(common),
         cached_only_dates=dates(cached_only),
@@ -264,6 +284,28 @@ def audit_history(
         "finished_at": utc_now(),
         "symbols_requested": len(symbols),
         "status_counts": dict(sorted(counts.items())),
+        "classification_counts": dict(sorted(
+            Counter(
+                row["primary_classification"]
+                for row in results
+            ).items()
+        )),
+        "review_priority_counts": dict(sorted(
+            Counter(
+                row["review_priority"]
+                for row in results
+            ).items()
+        )),
+        "review_required_symbols": [
+            row["symbol"]
+            for row in results
+            if row["review_priority"] in ("high", "medium")
+        ],
+        "retry_required_symbols": [
+            row["symbol"]
+            for row in results
+            if row["review_priority"] == "retry"
+        ],
         "all_histories_match": all(
             row["status"] == "match"
             for row in results
