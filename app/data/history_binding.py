@@ -180,8 +180,13 @@ def binding_reasons(conn, symbol, refresh):
     ):
         reasons.append("history_binding_attempt_mismatch")
 
-    if receipt.history_digest != history_digest(conn, symbol):
-        reasons.append("history_binding_digest_mismatch")
+    try:
+        digest = history_digest(conn, symbol)
+    except (ValueError, TypeError, OverflowError):
+        reasons.append("history_binding_digest_unreadable")
+    else:
+        if receipt.history_digest != digest:
+            reasons.append("history_binding_digest_mismatch")
 
     if receipt.reconciliation_revision != quarantine_revision(
         conn, symbol

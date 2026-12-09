@@ -87,16 +87,60 @@ def regime() -> dict:
     from app.data.database import connect
     from app.data.cache import load_bars
     from app.data.universe import SPY_TICKER, VIX_PROXY_TICKER
+    from datetime import datetime, timezone
     from app.strategy.regime import detect_regime
+    from app.data.decision_safety import evaluate_regime
+    from app.data.session_integrity import (
+        completed_session, CalendarUnavailable,
+    )
+
+    def unavailable(required, reasons):
+        return {
+            "as_of": None,
+            "required_session": (
+                required.isoformat() if required else None
+            ),
+            "is_tradeable": False,
+            "spy_adx": None,
+            "spy_above_200ema": None,
+            "vix": None,
+            "notes": list(reasons),
+            "data_integrity_ok": False,
+            "data_integrity_reasons": list(reasons),
+        }
+
+    try:
+        required = completed_session(
+            datetime.now(timezone.utc)
+        )
+    except CalendarUnavailable:
+        return unavailable(None, ["calendar_unavailable"])
+
     db = _db()
+
     with connect(db) as conn:
+        safety = evaluate_regime(conn, required)
+
+        if not safety.allowed:
+            return unavailable(required, safety.reasons)
+
         spy = load_bars(conn, SPY_TICKER)
         vixy = load_bars(conn, VIX_PROXY_TICKER)
-    if spy.empty:
-        raise HTTPException(503, "SPY bars unavailable; cannot compute regime")
-    r = detect_regime(spy, vixy_df=(None if vixy.empty else vixy))
+
+        # Do not let the strategy's optional VIXY path
+        # silently bypass the volatility assessment.
+        if len(spy) < 200 or len(vixy) < 50:
+            return unavailable(
+                required,
+                ["insufficient_regime_history"],
+            )
+
+        r = detect_regime(spy, vixy_df=vixy)
     return {
         "as_of": spy.index[-1].date().isoformat(),
+        "required_session": required.isoformat(),
+        "data_integrity_ok": True,
+        "data_integrity_reasons": [],
         "is_tradeable": r.is_tradeable,
         "spy_adx": round(r.spy_adx, 2),
         "spy_above_200ema": r.spy_above_200ema,
@@ -475,4 +519,11 @@ def market_heatmap_endpoint() -> dict:
     from app.data.market_heatmap import build_heatmap
     from app.data.universe import load_registry
 
-    return build_heatmap(_db(), load_registry())
+    from app.data.session_integrity import CalendarUnavailable
+
+    try:
+        return build_heatmap(_db(), load_registry())
+    except CalendarUnavailable:
+        raise HTTPException(
+            503, "Authoritative session calendar unavailable"
+        )

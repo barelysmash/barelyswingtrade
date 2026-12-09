@@ -8,12 +8,21 @@ from datetime import datetime, timezone
 
 from app.data.market_performance import calculate_performance
 from app.data.reconciliation import quality_state
-from app.data.refresh_quality import read_refresh_quality
+from app.data.decision_safety import evaluate_history
+from app.data.session_integrity import completed_session
 
 from app.data.market_cap_quality import resolve_cap, positive_number
 
 
-def build_heatmap(db_path, universe, caps_path=None):
+def build_heatmap(
+    db_path, universe, caps_path=None, *, required_session=None
+):
+    required = (
+        required_session
+        if required_session is not None
+        else completed_session(datetime.now(timezone.utc))
+    )
+
     caps_path = Path(caps_path or os.environ.get(
         "JARVIS_HEATMAP_CAPS",
         str(Path.home() / "jarvis-data/heatmap/market_caps.json"),
@@ -72,9 +81,18 @@ def build_heatmap(db_path, universe, caps_path=None):
             """)
         ]
 
-        benchmark_quarantined = (
-            quality_state(conn, "SPY") == "quarantined"
+        benchmark = evaluate_history(
+            conn, "SPY", required
         )
+
+        benchmark_flags = [
+            "benchmark_" + reason
+            for reason in benchmark.reasons
+        ]
+
+        # Preserve existing client-facing quarantine flag.
+        if "history_quarantined" in benchmark.reasons:
+            benchmark_flags.append("benchmark_quarantined")
 
         rows = []
 
@@ -94,36 +112,46 @@ def build_heatmap(db_path, universe, caps_path=None):
                 """, (ticker,))
             }
 
-            performance = calculate_performance(
-                bars, sessions
+            safety = evaluate_history(
+                conn, ticker, required
             )
 
             quality = quality_state(conn, ticker)
-            refresh = read_refresh_quality(conn, ticker)
+
+            # An invalid SPY history cannot define
+            # comparative return windows. A valid symbol
+            # may still expose its own current-session price.
+            reference_sessions = (
+                sessions
+                if benchmark.allowed
+                else [required.isoformat()]
+            )
+
+            performance = calculate_performance(
+                bars if safety.allowed else {},
+                reference_sessions,
+            )
 
             flags = performance["quality_flags"]
 
-            if quality == "quarantined":
-                flags.append("history_quarantined")
-
-            if benchmark_quarantined:
-                flags.append("benchmark_quarantined")
+            flags.extend(safety.reasons)
+            flags.extend(benchmark_flags)
 
             if quality == "unknown":
                 flags.append("history_not_verified")
 
-            if refresh.state in ("failed", "refreshing"):
-                flags.append(
-                    "refresh_" + refresh.state
-                )
-
-            if quality == "quarantined" or benchmark_quarantined:
+            if not safety.allowed or not benchmark.allowed:
                 performance["returns"] = dict.fromkeys(
                     performance["returns"]
                 )
 
-            if quality == "quarantined":
+            if not safety.allowed:
                 performance["price"] = None
+                performance["as_of"] = None
+
+            performance["quality_flags"] = list(
+                dict.fromkeys(flags)
+            )
 
             entry = caps.get(ticker)
 
@@ -133,8 +161,8 @@ def build_heatmap(db_path, universe, caps_path=None):
                 entry if isinstance(entry, dict) else {},
                 (
                     {}
-                    if quality == "quarantined"
-                    or benchmark_quarantined
+                    if not safety.allowed
+                    or not benchmark.allowed
                     else bars
                 ),
                 sessions,
@@ -149,6 +177,10 @@ def build_heatmap(db_path, universe, caps_path=None):
                 "enabled": symbol.enabled,
                 "is_tradeable": symbol.is_tradeable,
                 "history_ready": len(bars) >= 200,
+                "history_integrity_ok": safety.allowed,
+                "history_integrity_reasons": list(
+                    safety.reasons
+                ),
                 "history_bars": len(bars),
                 **performance,
             })
@@ -189,7 +221,19 @@ def build_heatmap(db_path, universe, caps_path=None):
             "price_basis": "adjusted_close",
             "mode": "completed_session_cache",
             "session_calendar": "cached_spy",
-            "as_of": sessions[-1] if sessions else None,
+            "as_of": (
+                required.isoformat()
+                if benchmark.allowed
+                else None
+            ),
+            "required_session": required.isoformat(),
+            "benchmark_integrity_ok": benchmark.allowed,
+            "benchmark_integrity_reasons": list(
+                benchmark.reasons
+            ),
+            "integrity_coverage": sum(
+                r["history_integrity_ok"] for r in rows
+            ),
             "generated_at": datetime.now(
                 timezone.utc
             ).isoformat(),

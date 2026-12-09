@@ -322,6 +322,15 @@ function renderTrades(d){
 }
 function renderRegime(r){
   const pill=$('regimePill'), txt=$('regimeText');
+  if(!r || r.data_integrity_ok === false){
+    pill.className='pill no';
+    txt.textContent='Data unavailable';
+    $('adx').textContent='n/a';
+    $('ema').textContent='n/a';
+    $('vix').textContent='n/a';
+    $('asof').textContent='n/a';
+    return;
+  }
   if(r.is_tradeable){ pill.className='pill go'; txt.textContent='Tradeable'; }
   else { pill.className='pill no'; txt.textContent='Suppressed'; }
   $('adx').textContent=r.spy_adx; $('ema').textContent=r.spy_above_200ema?'above':'below';
@@ -365,12 +374,13 @@ async function refresh(){
     renderPositions(pos.positions, marks);
     renderPendings(pend);
     renderTrades(tr);
-    if(reg) renderRegime(reg);
+    renderRegime(reg);
     if(!busy) renderArm(arm);
     const d=new Date();
     loadTuning();
     $('ts').textContent = 'updated '+d.toLocaleTimeString();
   }catch(e){
+    renderRegime(null);
     $('ts').textContent = 'connection error — retrying';
   }
 }
