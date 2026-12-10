@@ -13,6 +13,11 @@ from pathlib import Path
 
 import pandas as pd
 
+from app.data.volume_reconciliation import (
+    plan_volume_revisions,
+    apply_volume_revisions,
+)
+
 from app.data.replacement_evidence import quarantine_revision
 
 from app.data.cache import load_bars, upsert_bars
@@ -50,6 +55,7 @@ class ReconcileResult:
     bars_written: int = 0
     positions_held: int = 0
     requires_full_refresh: bool = False
+    volume_rows_revised: int = 0
 
 
 @contextmanager
@@ -246,8 +252,23 @@ def reconcile_incremental(
                 requires_full_refresh=True,
             )
 
-        # Preserve existing overlap bars. Small provider
-        # revisions must not introduce a new basis boundary.
+        # Preserve existing overlap prices. Only guarded
+        # refreshes of bound histories may revise volume.
+        volume_revisions = ()
+
+        if (
+            transaction_guard is not None
+            and transaction_complete is not None
+            and snapshot.binding_present
+            and read_history_binding(conn, symbol) is not None
+        ):
+            volume_revisions = plan_volume_revisions(
+                snapshot.history,
+                incoming,
+            )
+
+        # Preserve existing overlap prices and timestamps.
+        # Append genuinely new sessions as before.
         if snapshot.history.empty:
             new = incoming
         else:
@@ -257,6 +278,13 @@ def reconcile_incremental(
 
         written = upsert_bars(
             conn, symbol, new, adjusted=True
+        )
+
+        volume_rows_revised = apply_volume_revisions(
+            conn,
+            snapshot,
+            incoming,
+            volume_revisions,
         )
 
         # An overlap check cannot establish that all older
@@ -274,6 +302,7 @@ def reconcile_incremental(
             state,
             assessment.reason,
             bars_written=written,
+            volume_rows_revised=volume_rows_revised,
         )
 
 
