@@ -3,7 +3,7 @@ Description=Daily BarelySwingTrade critical history audit
 
 [Timer]
 OnCalendar=Mon..Fri *-*-* 17:15:00 America/Chicago
-Persistent=true
+Persistent=false
 AccuracySec=1min
 RandomizedDelaySec=30s
 Unit=barelyswing-history-audit@critical.service

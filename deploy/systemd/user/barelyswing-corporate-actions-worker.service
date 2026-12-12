@@ -6,6 +6,7 @@ Type=oneshot
 WorkingDirectory=%h/apps/barelyswingtrade/backend
 ExecStartPre=/usr/bin/mkdir -p %h/.local/state/barelyswingtrade
 ExecStart=/usr/bin/flock -w 600 -E 75 %h/.local/state/barelyswingtrade/audit-provider.lock %h/apps/barelyswingtrade/backend/.venv/bin/python -m app.scripts.corporate_actions worker --db %h/apps/barelyswingtrade/backend/data/barelyswingtrade.db --state-dir %h/.local/state/barelyswingtrade/corporate-actions --max-jobs 5
+ExecStopPost=%h/apps/barelyswingtrade/backend/.venv/bin/python -m app.scripts.audit_monitor record --state-dir %h/.local/state/barelyswingtrade/audit-monitor --job corporate-worker
 Environment=PYTHONUNBUFFERED=1
 UMask=0077
 Nice=10
