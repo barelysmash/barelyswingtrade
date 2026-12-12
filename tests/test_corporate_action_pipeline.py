@@ -510,3 +510,284 @@ def test_missing_completed_report_is_inconclusive(
     assert second[
         "position_adjustment_authorized"
     ] is False
+
+
+def complete_ordinary_event(workspace, *, price_changes=0):
+    """Complete a UNH audit without any active position."""
+
+    from tests.test_corporate_action_worker import fake_audit
+
+    before = workspace[0].read_bytes()
+
+    def transport(params):
+
+        return json.dumps({
+            "corporate_actions": {
+                "cash_dividends": [{
+                    "id": "ordinary-symbol-evidence",
+                    "symbol": "UNH",
+                    "process_date": "2026-12-08",
+                    "ex_date": "2026-12-07",
+                    "rate": 1.0,
+                }],
+            },
+            "next_page_token": None,
+        }).encode("utf-8")
+
+    discover(
+        workspace,
+        transport_factory=lambda: transport,
+    )
+
+    def runner(*args, **kwargs):
+
+        destination, report, code = fake_audit(
+            *args,
+            **kwargs,
+            code=2 if price_changes else 0,
+        )
+
+        report["total_price_changed_rows"] = price_changes
+        report["total_volume_changed_rows"] = 0
+
+        destination.write_text(
+            json.dumps(report),
+            encoding="utf-8",
+        )
+
+        return destination, report, code
+
+    first, code = worker(
+        workspace,
+        audit_runner=runner,
+    )
+
+    assert code == (2 if price_changes else 0)
+
+    assert first["matched_active_positions"] == 0
+
+    assert first["completed_ready_jobs"] == 1
+    assert first["intact_completed_evidence"] == 1
+    assert first["invalid_completed_evidence"] == []
+
+    result = first["worker_execution"]["results"][0]
+
+    assert result["symbol"] == "UNH"
+    assert workspace[0].read_bytes() == before
+
+    return result
+
+
+@pytest.mark.parametrize("damage", [
+    "missing",
+    "corrupt",
+])
+def test_ordinary_completed_evidence_damage_persists(
+    workspace,
+    damage,
+):
+
+    from pathlib import Path
+
+    result = complete_ordinary_event(workspace)
+
+    before = workspace[0].read_bytes()
+    artifact = Path(result["report_path"])
+
+    if damage == "missing":
+
+        artifact.unlink()
+
+    else:
+
+        artifact.write_text(
+            '{"corrupted": true}',
+            encoding="utf-8",
+        )
+
+    # No new audit request may hide the missing artifact.
+    for _ in range(2):
+
+        report, code = worker(workspace)
+
+        assert code == 3
+
+        assert report["completed_ready_jobs"] == 1
+        assert report["intact_completed_evidence"] == 0
+
+        assert report["worker_execution"][
+            "attempts_executed"
+        ] == 0
+
+        invalid = report["invalid_completed_evidence"]
+
+        assert len(invalid) == 1
+
+        assert invalid[0]["symbol"] == "UNH"
+
+        assert invalid[0]["reason"] == (
+            "audit_artifact_invalid"
+        )
+
+        assert report["replacement_authorized"] is False
+        assert report["position_adjustment_authorized"] is False
+
+    assert workspace[0].read_bytes() == before
+
+
+def test_completed_job_missing_exposure_fails_closed(
+    workspace,
+    monkeypatch,
+):
+
+    complete_ordinary_event(workspace)
+
+    original = pipeline.assess_exposure
+
+    def incomplete(*args, **kwargs):
+
+        report = original(*args, **kwargs)
+
+        report["results"] = [
+            row for row in report["results"]
+            if row["symbol"] != "UNH"
+        ]
+
+        return report
+
+    monkeypatch.setattr(
+        pipeline,
+        "assess_exposure",
+        incomplete,
+    )
+
+    for _ in range(2):
+
+        report, code = worker(workspace)
+
+        assert code == 3
+        assert report["completed_ready_jobs"] == 1
+        assert report["intact_completed_evidence"] == 0
+
+        invalid = report["invalid_completed_evidence"]
+
+        assert len(invalid) == 1
+        assert invalid[0]["symbol"] == "UNH"
+
+        assert invalid[0]["reason"] == (
+            "completed_job_missing_exposure"
+        )
+
+        assert report["worker_execution"][
+            "attempts_executed"
+        ] == 0
+
+
+def test_duplicate_exposure_result_rejected(
+    workspace,
+    monkeypatch,
+):
+
+    complete_ordinary_event(workspace)
+
+    original = pipeline.assess_exposure
+
+    def duplicate(*args, **kwargs):
+
+        report = original(*args, **kwargs)
+
+        report["results"].append(
+            dict(report["results"][0])
+        )
+
+        return report
+
+    monkeypatch.setattr(
+        pipeline,
+        "assess_exposure",
+        duplicate,
+    )
+
+    with pytest.raises(
+        pipeline.PipelineError,
+        match="duplicate_exposure_result",
+    ):
+
+        worker(workspace)
+
+    latest = json.loads(
+        (workspace[1] / "latest-worker.json").read_text()
+    )
+
+    assert latest["status"] == "failed"
+    assert latest["trading_authorized"] is False
+
+
+def test_dispatch_change_during_assessment_rejected(
+    workspace,
+    monkeypatch,
+):
+
+    complete_ordinary_event(workspace)
+
+    original = pipeline.read_dispatch_snapshot
+
+    calls = []
+
+    def changed_snapshot(*args, **kwargs):
+
+        state = original(*args, **kwargs)
+
+        calls.append(1)
+
+        if len(calls) == 2:
+
+            state["jobs"][0]["attempts"] += 1
+
+        return state
+
+    monkeypatch.setattr(
+        pipeline,
+        "read_dispatch_snapshot",
+        changed_snapshot,
+    )
+
+    with pytest.raises(
+        pipeline.PipelineError,
+        match="dispatch_changed_during_evidence_assessment",
+    ):
+
+        worker(workspace)
+
+    latest = json.loads(
+        (workspace[1] / "latest-worker.json").read_text()
+    )
+
+    assert latest["status"] == "failed"
+
+
+def test_ordinary_price_discrepancy_remains_reported(
+    workspace,
+):
+
+    complete_ordinary_event(
+        workspace,
+        price_changes=25,
+    )
+
+    for _ in range(2):
+
+        report, code = worker(workspace)
+
+        assert code == 2
+
+        assert report["worker_execution"][
+            "attempts_executed"
+        ] == 0
+
+        assert report["completed_ready_jobs"] == 1
+        assert report["intact_completed_evidence"] == 1
+        assert report["invalid_completed_evidence"] == []
+
+        assert report["trading_authorized"] is False
+        assert report["replacement_authorized"] is False

@@ -21,12 +21,12 @@ from pathlib import Path
 from app.data.corporate_actions import canonical_json
 
 from app.data.corporate_action_dispatch import (
-    read_jobs,
     read_registry_snapshot,
     sync_dispatch,
 )
 from app.data.corporate_action_exposure import (
     assess_exposure,
+    read_dispatch_snapshot,
 )
 from app.data.corporate_action_provider import (
     AlpacaCorporateActionTransport,
@@ -617,6 +617,10 @@ def execute_worker(
                 "registry_changed_during_worker"
             )
 
+        dispatch_before = read_dispatch_snapshot(
+            paths["dispatch"]
+        )
+
         exposure = assess_exposure(
             paths["registry"],
             paths["dispatch"],
@@ -624,6 +628,36 @@ def execute_worker(
             required_session=required,
             source=source,
         )
+
+        dispatch_after = read_dispatch_snapshot(
+            paths["dispatch"]
+        )
+
+        if dispatch_before != dispatch_after:
+
+            raise PipelineError(
+                "dispatch_changed_during_evidence_assessment"
+            )
+
+        if (
+            completed_session(clock()) != required
+            or corporate_action_scope(database) != scope
+        ):
+
+            raise PipelineError(
+                "scope_or_session_changed_during_assessment"
+            )
+
+        if (
+            registry_revision_fingerprint(
+                paths["registry"], source
+            )
+            != receipt["registry_revision_sha256"]
+        ):
+
+            raise PipelineError(
+                "registry_changed_during_assessment"
+            )
 
         paths["exposures"].mkdir(
             parents=True,
@@ -637,7 +671,7 @@ def execute_worker(
 
         atomic_json(exposure_path, exposure)
 
-        jobs = read_jobs(paths["dispatch"])
+        jobs = dispatch_after["jobs"]
 
         ready_remaining = sum(
             job["eligibility"] == "ready"
@@ -661,28 +695,68 @@ def execute_worker(
             and job["execution_state"] == "completed"
         }
 
-        # A completed job without an intact audit artifact
-        # must not produce a successful clean outcome.
-        # Prior-session reports remain historical evidence.
-        invalid_completed_evidence = [
-            {
-                "identity": result["identity"],
-                "revision": result["revision"],
-                "symbol": result["symbol"],
-                "reason": result["audit_evidence"]["status"],
-            }
-            for result in exposure["results"]
-            if (
+        # Index every assessed event/security revision.
+        # A duplicate result is an inconsistent assessment.
+        assessed = {}
+
+        for result in exposure["results"]:
+
+            key = (
                 result["identity"],
                 result["revision"],
                 result["symbol"],
-            ) in completed_ready
-            and result["audit_evidence"]["status"]
-            not in (
-                "verified_report",
-                "prior_session_report",
             )
-        ]
+
+            if key in assessed:
+
+                raise PipelineError(
+                    "duplicate_exposure_result"
+                )
+
+            assessed[key] = result
+
+        # Iterate over completed jobs, not just returned
+        # assessments. An omitted result must fail closed.
+        invalid_completed_evidence = []
+
+        intact_completed_evidence = 0
+
+        for key in sorted(completed_ready):
+
+            identity, revision, symbol = key
+
+            result = assessed.get(key)
+
+            if result is None:
+
+                reason = "completed_job_missing_exposure"
+
+            else:
+
+                reason = result["audit_evidence"]["status"]
+
+                if reason in (
+                    "verified_report",
+                    "prior_session_report",
+                ):
+
+                    # Prior reports are intact historical
+                    # evidence, not proof of current freshness.
+                    intact_completed_evidence += 1
+                    continue
+
+            invalid_completed_evidence.append({
+                "identity": identity,
+                "revision": revision,
+                "symbol": symbol,
+                "reason": reason,
+            })
+
+        assert (
+            intact_completed_evidence
+            + len(invalid_completed_evidence)
+            == len(completed_ready)
+        )
 
         outcomes = {
             result["outcome"]
@@ -730,6 +804,10 @@ def execute_worker(
             "worker_execution": execution,
             "ready_jobs_remaining": ready_remaining,
             "manual_review_jobs": review_jobs,
+            "completed_ready_jobs": len(completed_ready),
+            "intact_completed_evidence": (
+                intact_completed_evidence
+            ),
             "invalid_completed_evidence": (
                 invalid_completed_evidence
             ),
@@ -961,6 +1039,11 @@ def main(argv=None):
         print(
             "MANUAL_REVIEW_JOBS="
             + str(report["manual_review_jobs"])
+        )
+
+        print(
+            "INVALID_COMPLETED_EVIDENCE="
+            + str(len(report["invalid_completed_evidence"]))
         )
 
         print(
