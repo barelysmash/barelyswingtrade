@@ -159,7 +159,13 @@ def bind_worker(
     return recovered
 
 
-def claim_next(path, required, now):
+def claim_group(path, required, now, *, limit):
+
+    if type(limit) is not int or not 1 <= limit <= MAX_JOBS:
+
+        raise DispatchError("invalid_group_budget")
+
+    claimed = []
 
     with transaction(path) as conn:
 
@@ -184,6 +190,10 @@ def claim_next(path, required, now):
         for candidate in jobs:
 
             job = dict(candidate)
+
+            if claimed and job["symbol"] != claimed[0]["symbol"]:
+                continue
+
             key = job_key(job)
 
             previous = conn.execute("""
@@ -239,12 +249,108 @@ def claim_next(path, required, now):
                   AND symbol=?
             """, (attempt, *key))
 
-            return {
+            claimed.append({
                 **job,
                 "attempt": attempt,
-            }
+            })
 
-    return None
+            if len(claimed) == limit:
+                break
+
+    return claimed
+
+
+def claim_next(path, required, now):
+
+    claimed = claim_group(
+        path, required, now, limit=1
+    )
+
+    return claimed[0] if claimed else None
+
+
+def _finish_attempt(
+    conn,
+    job,
+    required,
+    now,
+    outcome,
+    *,
+    report_path=None,
+    report_sha256=None,
+    error_type=None,
+):
+
+    key = job_key(job)
+
+
+    current = conn.execute("""
+        SELECT eligibility, planned_session, attempts
+        FROM dispatch_jobs
+        WHERE identity=?
+          AND revision=?
+          AND symbol=?
+    """, key).fetchone()
+
+    if (
+        current is None
+        or current["attempts"] != job["attempt"]
+    ):
+
+        raise DispatchError("attempt_ownership_lost")
+
+    if (
+        current["eligibility"] != "ready"
+        or current["planned_session"] != required
+    ):
+
+        outcome = "stale"
+        error_type = "job_eligibility_changed"
+
+    updated = conn.execute("""
+        UPDATE dispatch_attempts
+        SET outcome=?,
+            finished_at=?,
+            report_path=?,
+            report_sha256=?,
+            error_type=?
+        WHERE identity=?
+          AND revision=?
+          AND symbol=?
+          AND attempt=?
+          AND outcome='running'
+    """, (
+        outcome,
+        timestamp(now),
+        report_path,
+        report_sha256,
+        error_type,
+        *key,
+        job["attempt"],
+    )).rowcount
+
+    if updated != 1:
+
+        raise DispatchError(
+            "attempt_completion_conflict"
+        )
+
+    conn.execute("""
+        UPDATE dispatch_jobs
+        SET execution_state=?
+        WHERE identity=?
+          AND revision=?
+          AND symbol=?
+    """, (
+        "completed"
+        if outcome in COMPLETE_OUTCOMES
+        else "retry",
+        *key,
+    ))
+
+
+
+    return outcome
 
 
 def finish_attempt(
@@ -259,75 +365,57 @@ def finish_attempt(
     error_type=None,
 ):
 
-    key = job_key(job)
+    with transaction(path) as conn:
+
+        return _finish_attempt(
+            conn,
+            job,
+            required,
+            now,
+            outcome,
+            report_path=report_path,
+            report_sha256=report_sha256,
+            error_type=error_type,
+        )
+
+
+def finish_group(
+    path,
+    group,
+    required,
+    now,
+    outcome,
+    *,
+    report_path=None,
+    report_sha256=None,
+    error_type=None,
+):
+
+    if (
+        not group
+        or len(group) > MAX_JOBS
+        or len({job["symbol"] for job in group}) != 1
+        or len({job_key(job) for job in group}) != len(group)
+    ):
+
+        raise DispatchError("invalid_completion_group")
 
     with transaction(path) as conn:
 
-        current = conn.execute("""
-            SELECT eligibility, planned_session, attempts
-            FROM dispatch_jobs
-            WHERE identity=?
-              AND revision=?
-              AND symbol=?
-        """, key).fetchone()
-
-        if (
-            current is None
-            or current["attempts"] != job["attempt"]
-        ):
-
-            raise DispatchError("attempt_ownership_lost")
-
-        if (
-            current["eligibility"] != "ready"
-            or current["planned_session"] != required
-        ):
-
-            outcome = "stale"
-            error_type = "job_eligibility_changed"
-
-        updated = conn.execute("""
-            UPDATE dispatch_attempts
-            SET outcome=?,
-                finished_at=?,
-                report_path=?,
-                report_sha256=?,
-                error_type=?
-            WHERE identity=?
-              AND revision=?
-              AND symbol=?
-              AND attempt=?
-              AND outcome='running'
-        """, (
-            outcome,
-            timestamp(now),
-            report_path,
-            report_sha256,
-            error_type,
-            *key,
-            job["attempt"],
-        )).rowcount
-
-        if updated != 1:
-
-            raise DispatchError(
-                "attempt_completion_conflict"
+        return [
+            _finish_attempt(
+                conn,
+                job,
+                required,
+                now,
+                outcome,
+                report_path=report_path,
+                report_sha256=report_sha256,
+                error_type=error_type,
             )
+            for job in group
+        ]
 
-        conn.execute("""
-            UPDATE dispatch_jobs
-            SET execution_state=?
-            WHERE identity=?
-              AND revision=?
-              AND symbol=?
-        """, (
-            "completed"
-            if outcome in COMPLETE_OUTCOMES
-            else "retry",
-            *key,
-        ))
-
-    return outcome
 
 
 def validate_report(
@@ -502,6 +590,7 @@ def run_worker(
         audit_runner = run_audit
 
     results = []
+    audit_requests = 0
 
     with worker_lock(dispatch):
 
@@ -523,7 +612,7 @@ def run_worker(
             dispatch, db, reports, started
         )
 
-        for _ in range(max_jobs):
+        while len(results) < max_jobs:
 
             # Refresh eligibility before each claim.
             # Stop rather than mix completed sessions.
@@ -540,14 +629,17 @@ def run_worker(
                 source=source,
             )
 
-            job = claim_next(
+            group = claim_group(
                 dispatch,
                 required.isoformat(),
                 instant,
+                limit=max_jobs - len(results),
             )
 
-            if job is None:
+            if not group:
                 break
+
+            job = group[0]
 
             outcome = "error"
             artifact = None
@@ -555,6 +647,8 @@ def run_worker(
             error_type = None
 
             try:
+
+                audit_requests += 1
 
                 destination, report, code = audit_runner(
                     db,
@@ -576,14 +670,22 @@ def run_worker(
 
                 # Detect an event revision observed
                 # while its audit was in progress.
-                latest = read_registry_snapshot(
+                histories = read_registry_snapshot(
                     registry, source
-                )[job["identity"]][-1]
+                )
+
+                # No shared completion if any claimed
+                # event revision changed during retrieval.
+                revision_changed = any(
+                    histories[item["identity"]][-1]["revision"]
+                    != item["revision"]
+                    or histories[item["identity"]][-1]["payload_sha256"]
+                    != item["payload_sha256"]
+                    for item in group
+                )
 
                 if (
-                    latest["revision"] != job["revision"]
-                    or latest["payload_sha256"]
-                    != job["payload_sha256"]
+                    revision_changed
                     or completed_session(clock()) != required
                 ):
 
@@ -597,9 +699,9 @@ def run_worker(
                 outcome = "error"
                 error_type = type(exc).__name__
 
-            outcome = finish_attempt(
+            outcomes = finish_group(
                 dispatch,
-                job,
+                group,
                 required.isoformat(),
                 clock(),
                 outcome,
@@ -608,21 +710,27 @@ def run_worker(
                 error_type=error_type,
             )
 
-            results.append({
-                "identity": job["identity"],
-                "revision": job["revision"],
-                "symbol": job["symbol"],
-                "attempt": job["attempt"],
-                "outcome": outcome,
-                "report_path": artifact,
-                "report_sha256": digest,
-            })
+            for item, final_outcome in zip(group, outcomes):
+
+                results.append({
+                    "identity": item["identity"],
+                    "revision": item["revision"],
+                    "symbol": item["symbol"],
+                    "attempt": item["attempt"],
+                    "outcome": final_outcome,
+                    "report_path": artifact,
+                    "report_sha256": digest,
+                })
 
     return {
         "required_session": required.isoformat(),
         "source": source,
         "interrupted_attempts_recovered": recovered,
         "attempts_executed": len(results),
+        "audit_requests_executed": audit_requests,
+        "audit_requests_saved": (
+            len(results) - audit_requests
+        ),
         "results": results,
         "replacement_authorized": False,
         "position_adjustment_authorized": False,

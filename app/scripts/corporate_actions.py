@@ -1032,6 +1032,16 @@ def main(argv=None):
         )
 
         print(
+            "AUDIT_REQUESTS_EXECUTED="
+            + str(report["worker_execution"]["audit_requests_executed"])
+        )
+
+        print(
+            "AUDIT_REQUESTS_SAVED="
+            + str(report["worker_execution"]["audit_requests_saved"])
+        )
+
+        print(
             "READY_JOBS_REMAINING="
             + str(report["ready_jobs_remaining"])
         )

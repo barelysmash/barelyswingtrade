@@ -518,3 +518,310 @@ def test_deferred_events_not_executed(workspace):
 
     assert result["attempts_executed"] == 1
     assert result["results"][0]["symbol"] == "SPY"
+
+
+def test_same_symbol_events_share_one_audit(workspace):
+
+    append_event(
+        workspace[0],
+        event_id="second",
+        symbol="SPY",
+    )
+
+    calls = []
+
+    def runner(*args, **kwargs):
+
+        calls.append(kwargs["requested"])
+
+        return fake_audit(*args, **kwargs)
+
+    result = worker(
+        workspace,
+        audit_runner=runner,
+    )
+
+    assert calls == [("SPY",)]
+
+    assert result["attempts_executed"] == 2
+    assert result["audit_requests_executed"] == 1
+    assert result["audit_requests_saved"] == 1
+
+    attempts = read_attempts(workspace[1])
+
+    assert len(attempts) == 2
+
+    assert len({a["identity"] for a in attempts}) == 2
+
+    assert len({
+        a["report_sha256"] for a in attempts
+    }) == 1
+
+    assert all(
+        a["outcome"] == "clean" for a in attempts
+    )
+
+    assert worker(workspace)["audit_requests_executed"] == 0
+
+
+def test_group_preserves_event_attempt_budget(workspace):
+
+    for number in range(5):
+
+        append_event(
+            workspace[0],
+            event_id=f"additional-{number}",
+            symbol="SPY",
+        )
+
+    first = worker(workspace, max_jobs=5)
+
+    assert first["attempts_executed"] == 5
+    assert first["audit_requests_executed"] == 1
+    assert first["audit_requests_saved"] == 4
+
+    second = worker(workspace, max_jobs=5)
+
+    assert second["attempts_executed"] == 1
+    assert second["audit_requests_executed"] == 1
+
+    assert len(read_attempts(workspace[1])) == 6
+
+
+def test_group_excludes_future_events(workspace):
+
+    append_event(
+        workspace[0],
+        event_id="future",
+        symbol="SPY",
+        ex_date="2026-12-10",
+    )
+
+    result = worker(workspace)
+
+    assert result["attempts_executed"] == 1
+    assert result["audit_requests_executed"] == 1
+
+    jobs = read_jobs(workspace[1])
+
+    assert sum(
+        job["eligibility"] == "deferred"
+        for job in jobs
+    ) == 1
+
+
+def test_group_never_shares_across_symbols(workspace):
+
+    append_event(
+        workspace[0],
+        event_id="second",
+        symbol="SPY",
+    )
+
+    append_event(
+        workspace[0],
+        event_id="ordinary",
+        symbol="UNH",
+    )
+
+    calls = []
+
+    def runner(*args, **kwargs):
+
+        calls.append(kwargs["requested"])
+
+        return fake_audit(*args, **kwargs)
+
+    result = worker(
+        workspace,
+        audit_runner=runner,
+    )
+
+    assert calls == [("SPY",), ("UNH",)]
+
+    assert result["attempts_executed"] == 3
+    assert result["audit_requests_executed"] == 2
+
+    attempts = read_attempts(workspace[1])
+
+    by_symbol = {}
+
+    for attempt in attempts:
+
+        by_symbol.setdefault(
+            attempt["symbol"], set()
+        ).add(attempt["report_sha256"])
+
+    assert len(by_symbol["SPY"]) == 1
+    assert len(by_symbol["UNH"]) == 1
+
+    assert by_symbol["SPY"].isdisjoint(
+        by_symbol["UNH"]
+    )
+
+
+def test_revision_change_invalidates_group(workspace):
+
+    append_event(
+        workspace[0],
+        event_id="second",
+        symbol="SPY",
+    )
+
+    def runner(*args, **kwargs):
+
+        result = fake_audit(*args, **kwargs)
+
+        append_event(
+            workspace[0],
+            event_id="second",
+            symbol="SPY",
+            revision=2,
+        )
+
+        return result
+
+    result = worker(
+        workspace,
+        audit_runner=runner,
+        max_jobs=2,
+    )
+
+    assert result["audit_requests_executed"] == 1
+    assert result["attempts_executed"] == 2
+
+    assert {
+        row["outcome"]
+        for row in result["results"]
+    } == {"stale"}
+
+    assert not any(
+        job["execution_state"] == "completed"
+        for job in read_jobs(workspace[1])
+    )
+
+
+def test_group_failure_retains_retry_cooldown(workspace):
+
+    append_event(
+        workspace[0],
+        event_id="second",
+        symbol="SPY",
+    )
+
+    def runner(*args, **kwargs):
+
+        raise ConnectionError("fixture failure")
+
+    result = worker(
+        workspace,
+        audit_runner=runner,
+    )
+
+    assert result["attempts_executed"] == 2
+    assert result["audit_requests_executed"] == 1
+
+    assert {
+        row["outcome"]
+        for row in result["results"]
+    } == {"error"}
+
+    assert worker(
+        workspace,
+        now=NOW + timedelta(minutes=59),
+    )["attempts_executed"] == 0
+
+    later = worker(
+        workspace,
+        now=NOW + timedelta(hours=1),
+    )
+
+    assert later["attempts_executed"] == 2
+    assert later["audit_requests_executed"] == 1
+
+    assert all(
+        row["attempt"] == 2
+        for row in later["results"]
+    )
+
+
+def test_group_completion_failure_rolls_back_all(
+    workspace,
+    monkeypatch,
+):
+
+    from app.data import corporate_action_worker as module
+
+    append_event(
+        workspace[0],
+        event_id="second",
+        symbol="SPY",
+    )
+
+    original = module._finish_attempt
+    calls = []
+
+    def broken(*args, **kwargs):
+
+        calls.append(1)
+
+        result = original(*args, **kwargs)
+
+        if len(calls) == 2:
+
+            raise RuntimeError(
+                "injected group completion failure"
+            )
+
+        return result
+
+    monkeypatch.setattr(
+        module,
+        "_finish_attempt",
+        broken,
+    )
+
+    with pytest.raises(
+        RuntimeError,
+        match="injected group completion failure",
+    ):
+
+        worker(workspace)
+
+    attempts = read_attempts(workspace[1])
+
+    assert len(attempts) == 2
+
+    # Both attempts were claimed before provider access,
+    # but neither completion survived the failed transaction.
+
+    assert {
+        row["outcome"] for row in attempts
+    } == {"running"}
+
+    monkeypatch.setattr(
+        module,
+        "_finish_attempt",
+        original,
+    )
+
+    recovered = worker(workspace)
+
+    assert recovered[
+        "interrupted_attempts_recovered"
+    ] == 2
+
+    assert recovered["audit_requests_executed"] == 0
+
+    assert {
+        row["outcome"]
+        for row in read_attempts(workspace[1])
+    } == {"interrupted"}
+
+    later = worker(
+        workspace,
+        now=NOW + timedelta(hours=1),
+    )
+
+    assert later["attempts_executed"] == 2
+    assert later["audit_requests_executed"] == 1
